@@ -17,6 +17,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -457,7 +458,14 @@ class FakeAgentPipelineTests(unittest.TestCase):
         # The builder's commit was merged back into main and the worktree cleaned up.
         self.assertTrue((c.repo / "impl_aa_01.txt").is_file())
         self.assertIn("feat(AA-01)", git(c.repo, "log", "--oneline", "-5"))
-        self.assertFalse((c.repo / ".roadmap" / "worktrees" / "AA-01").exists())
+        wt = c.repo / ".roadmap" / "worktrees" / "AA-01"
+        if wt.exists():  # explain *why* the worktree survived, for platforms we can't debug locally
+            left = sorted(str(p.relative_to(wt)) for p in wt.rglob("*"))[:40]
+            listing = git(c.repo, "worktree", "list", "--porcelain")
+            retry = subprocess.run(["git", "-C", str(c.repo), "worktree", "remove", "--force", str(wt)],
+                                   capture_output=True, text=True)
+            self.fail(f"worktree left behind\nfiles: {left}\nworktree list:\n{listing}\n"
+                      f"remove --force -> {retry.returncode}: {retry.stderr.strip()}\nrun log tail:\n{log_text[-1500:]}")
         stages = [ln.split("\t") for ln in self.log.read_text(encoding="utf-8").splitlines()]
         builder_cwds = [cwd for stage, cwd in stages if stage == "builder"]
         self.assertTrue(builder_cwds, "builder stage never ran")
