@@ -197,6 +197,24 @@ def discovered_skills(m: Machine, agent: str, cwd: Path) -> list[str] | None:
     return None  # agy: skills are listed only inside a signed-in session (/skills)
 
 
+def discovery_roots(m: Machine, agent: str, cwd: Path) -> list[str]:
+    """Where the CLI says it looked for user skills (for failure messages)."""
+    if agent == "codex":
+        res = m.run(["codex", "debug", "prompt-input"], cwd=cwd, timeout=120, check=False)
+        try:
+            text = "\n".join(_strings(json.loads(res.stdout)))
+        except ValueError:
+            return [res.stderr[-500:]]
+        return re.findall(r"(?m)^- `r\d+` = `([^`]+)`", text)
+    if agent == "grok":
+        res = m.run(["grok", "inspect", "--json"], cwd=cwd, timeout=120, check=False)
+        try:
+            return sorted({s.get("source", {}).get("path", "") for s in json.loads(res.stdout).get("skills", [])})
+        except ValueError:
+            return [res.stderr[-500:]]
+    return []
+
+
 def _strings(obj: object):
     if isinstance(obj, str):
         yield obj
@@ -269,8 +287,9 @@ class _AgentLifecycle:
             stray = self.m.home / ".claude" / "skills" / "roadmap"
             self.assertFalse(stray.exists(), "a ~/.claude/skills copy next to the plugin lists /roadmap twice")
             return
-        self.assertEqual(names.count("roadmap"), count, names)
-        self.assertEqual(names.count("roadmap-audit"), count, names)
+        where = discovery_roots(self.m, self.agent, self.repo)
+        self.assertEqual(names.count("roadmap"), count, f"{names}\nroots the CLI searched: {where}")
+        self.assertEqual(names.count("roadmap-audit"), count, f"{names}\nroots the CLI searched: {where}")
 
     # -- the test ------------------------------------------------------------ #
     def test_lifecycle(self) -> None:
