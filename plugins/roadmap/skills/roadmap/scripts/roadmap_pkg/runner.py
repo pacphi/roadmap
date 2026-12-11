@@ -750,6 +750,36 @@ def _format_stream_line(cli_name: str, raw_line: str, delta_buf: list[str]) -> l
 
 
 def run_ticket_pipeline(roadmap_path: Path, item_id: str, *, skip_planner: bool = False) -> int:
+    try:
+        return _run_ticket_pipeline(roadmap_path, item_id, skip_planner=skip_planner)
+    finally:
+        _reap_finished_worktree(roadmap_path, item_id)
+
+
+def _reap_finished_worktree(roadmap_path: Path, item_id: str) -> None:
+    """Remove the worktree of a ticket that finished (Done, so already merged).
+
+    The builder agent runs `roadmap.py finish` from inside its worktree. On Windows a directory
+    that is a live process's working directory cannot be deleted, so the cleanup inside `finish`
+    leaves it behind; retry here, after the agent has exited.
+    """
+    try:
+        item = next((i for i in parse_roadmap(roadmap_path) if i.id.upper() == item_id.upper()), None)
+        if item is None or item.status != "done":
+            return
+        repo_root = roadmap_path.resolve().parent
+        wt = worktree_path_for(repo_root, item.id)
+        if not wt.exists():
+            return
+        for args in (["worktree", "remove", "--force", str(wt)], ["worktree", "prune"],
+                     ["branch", "-d", worktree_branch_for(item.id)]):
+            subprocess.run(["git", "-C", str(repo_root), *args], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False)
+    except Exception:
+        pass
+
+
+def _run_ticket_pipeline(roadmap_path: Path, item_id: str, *, skip_planner: bool = False) -> int:
     items = parse_roadmap(roadmap_path)
     item = next((i for i in items if i.id.upper() == item_id.upper()), None)
     if not item:

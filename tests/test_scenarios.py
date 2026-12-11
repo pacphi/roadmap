@@ -227,6 +227,40 @@ class CliJourneyTests(unittest.TestCase):
         self.assertLess(order.index("AA-01"), order.index("AA-05"))
 
 
+class WindowsPortabilityTests(unittest.TestCase):
+    """Windows-specific behaviour, checked on every OS."""
+
+    def test_agent_cmd_keeps_windows_backslashes(self) -> None:
+        from roadmap_pkg.cli_models import split_command_line
+        cmd = r'"C:\Program Files\Python315\python.exe" -c "import time; time.sleep(5)"'
+        self.assertEqual(split_command_line(cmd, posix=False),
+                         [r"C:\Program Files\Python315\python.exe", "-c", "import time; time.sleep(5)"])
+        self.assertEqual(split_command_line(r"C:\Python315\python.exe -c 'print(1)'", posix=False),
+                         [r"C:\Python315\python.exe", "-c", "print(1)"])
+        self.assertEqual(split_command_line("python3 -c 'print(1)' 'a b'", posix=True),
+                         ["python3", "-c", "print(1)", "a b"])
+
+    def test_finished_ticket_worktree_is_reaped(self) -> None:
+        """`finish` runs inside the worktree; on Windows its removal is retried after the agent exits."""
+        from roadmap_pkg import runner
+        cli = RoadmapCli()
+        try:
+            cli.write(GREENFIELD)
+            created = roadmap.ensure_ticket_worktree(cli.repo, "AA-01")
+            self.assertIsNotNone(created)
+            wt = created[0]
+            self.assertTrue(wt.exists())
+            # Not done yet: the worktree must be left alone.
+            runner._reap_finished_worktree(cli.roadmap, "AA-01")
+            self.assertTrue(wt.exists())
+            roadmap.set_item_status(cli.roadmap, "AA-01", "done", None)
+            runner._reap_finished_worktree(cli.roadmap, "AA-01")
+            self.assertFalse(wt.exists())
+            self.assertNotIn(roadmap.worktree_branch_for("AA-01"), git(cli.repo, "branch", "--list"))
+        finally:
+            cli.close()
+
+
 class AnalyticsTests(unittest.TestCase):
     """compute_analytics feeds /analytics; check its numbers against a known history."""
 
@@ -261,6 +295,9 @@ class AnalyticsTests(unittest.TestCase):
                 self.assertEqual(data["done"], 3)  # AA-00 + AA-01 + AA-02
                 self.assertEqual(data["open"], 5)
                 self.assertEqual(len(data["burndown"]["days"]), len(data["burndown"]["open"]))
+                # Day labels are "Dec 1" style; built without the glibc-only %-d, which Windows rejects.
+                for label in data["burndown"]["days"]:
+                    self.assertRegex(label, r"^[A-Z][a-z]{2} [1-9]\d?$")
                 self.assertTrue(data["kpis"])
                 self.assertIsInstance(data["hotspots"], list)
                 json.dumps(data)  # must be JSON-serialisable for /api/analytics

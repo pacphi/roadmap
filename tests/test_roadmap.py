@@ -1604,7 +1604,7 @@ class PlanApprovalGateTests(unittest.TestCase):
             self.assertIn("--permission-mode", c_on)
             self.assertIn("auto", c_on)
             self.assertIn("--add-dir", c_on)
-            self.assertIn("/tmp/rm-plans", c_on)
+            self.assertIn(str(Path("/tmp/rm-plans")), c_on)
             _, a_on = roadmap.command_for_cli("agy", "hi", disable_skills=False)
             _, a_off = roadmap.command_for_cli("agy", "hi", disable_skills=True)
         self.assertNotIn("--disable-slash-commands", c_on)
