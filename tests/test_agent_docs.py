@@ -48,6 +48,19 @@ class AgentInstructionFilesTests(unittest.TestCase):
             self.assertTrue((REPO_ROOT / rel).exists(), f"AGENTS.md mentions missing path {rel}")
 
 
+class AttributionPolicyTests(unittest.TestCase):
+    def test_agents_md_forbids_ai_attribution(self) -> None:
+        text = AGENTS.read_text(encoding="utf-8")
+        self.assertIn("No AI attribution", text)
+        for needle in ("Co-Authored-By:", "Claude-Session:", "Generated with"):
+            self.assertIn(needle, text)
+
+    def test_repo_files_carry_no_ai_attribution_trailers(self) -> None:
+        pattern = re.compile(r"^(Co-Authored-By: .*(anthropic|openai|google)|Claude-Session: )", re.I | re.M)
+        for path in [REPO_ROOT / "README.md", *(REPO_ROOT / "docs").glob("*.md"), *(REPO_ROOT / ".github").rglob("*.md")]:
+            self.assertIsNone(pattern.search(path.read_text(encoding="utf-8")), f"attribution trailer in {path.name}")
+
+
 class ReadmeLandingPageTests(unittest.TestCase):
     def setUp(self) -> None:
         self.readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

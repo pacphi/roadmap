@@ -45,6 +45,7 @@ claude plugin validate . && claude plugin validate plugins/roadmap --strict
    - Build paths with `pathlib`. Repo-relative paths shown in the UI or returned from the API use `.as_posix()`.
    - Don't use platform-specific `strftime` codes (`%-d`, `%e`); format the number yourself.
    - Give every long-lived `subprocess.Popen` an explicit `cwd`, usually the repo root. Windows can't delete a directory that is some process's working directory, and agents run `finish` from inside ticket worktrees.
+   - After `git worktree remove`, don't assume the directory is gone. On Windows git can unregister the worktree and delete its files but leave an empty directory behind. `runner._reap_finished_worktree` cleans that up, and it never deletes files.
    - Split user-supplied command lines with `cli_models.split_command_line`, not `shlex.split` directly.
    - Open text files with `encoding="utf-8"`.
 4. **Don't weaken the local server's security.** Keep the loopback `Host` check, the session token, the Origin, `Sec-Fetch-Site` and Content-Type checks, and the CSP:
@@ -78,6 +79,8 @@ claude plugin validate . && claude plugin validate plugins/roadmap --strict
 
 ## Commits and pull requests
 
+- **Authorship is the human maintainer's.** Commit as the maintainer's configured git identity. Never set an AI tool or vendor as author or committer (for example `Claude <noreply@anthropic.com>`).
+- **No AI attribution anywhere in history.** That rules out `Co-Authored-By:` lines naming an AI model, session links such as `Claude-Session:` or claude.ai/code URLs, and "Generated with ..." footers. It applies to commit messages and PR descriptions, even if your tooling adds these lines by default. Naming a supported CLI in the content is fine (for example `fix(claude): ...`).
 - Use Conventional Commit subjects, as in the history: `feat(scope): ...`, `fix(scope): ...`, `docs: ...`, `test: ...`, `ci: ...`.
 - One logical change per commit, with a body that says why.
 - PRs target `main`. CI must be green on Ubuntu, macOS and Windows.
