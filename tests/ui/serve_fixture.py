@@ -81,8 +81,11 @@ def main() -> int:
     )
     server_log = tmp / "server.log"
     log_fh = open(server_log, "wb")
+    # stdin=DEVNULL: our own stdin is a pipe we block reading below. On Windows, a child that
+    # inherits a synchronous pipe handle with a read pending hangs on it (git's startup checks
+    # stdin), so every git call the server makes for / and /commits would stall until killed.
     proc = subprocess.Popen([sys.executable, str(SCRIPT), "serve", str(repo / "ROADMAP.md"), "--port", str(port)],
-                            cwd=repo, env=env, stdout=log_fh, stderr=subprocess.STDOUT)
+                            cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT)
 
     def shutdown(*_a) -> None:
         proc.terminate()
