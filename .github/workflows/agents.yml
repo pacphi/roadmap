@@ -7,8 +7,8 @@ name: Agent CLI lifecycle
 #
 # The weekly run catches a new CLI release that breaks the skill before users hit it.
 #
-# macOS legs run on pushes to main, the weekly run, manual dispatch and pull requests labelled
-# ci:macos-full, but not on other pull requests: macOS runners are scarce (see macos-plan.yml).
+# macOS legs run on the weekly run, manual dispatch and pull requests labelled ci:macos-full, but not
+# on other pull requests or pushes to main: macOS runners are scarce (see macos-plan.yml).
 
 on:
   push:
@@ -28,7 +28,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: agents-${{ github.workflow }}-${{ github.ref }}
+  # The event is part of the group so that a push to main and the weekly run never cancel each other.
+  group: agents-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:

@@ -77,7 +77,7 @@ cd plugins/roadmap && claude plugin eval . --trust-plugin --scaffold --allow-too
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push and pull request:
+`.github/workflows/ci.yml` runs on every push and pull request, and nightly at 02:17 UTC:
 
 - **Lint:** actionlint, ruff, byte-compilation, shell syntax, and a parse check of the embedded board JavaScript.
 - **Plugin:** `claude plugin validate --strict` for the marketplace and the plugin.
@@ -93,11 +93,11 @@ Every action is pinned to a full commit SHA, with the release tag in a trailing 
 
 GitHub runs at most 5 macOS jobs at once per account, and macOS runners are often short of capacity. A job that waits too long is cancelled before it starts, with the annotation "The job was not acquired by Runner of type hosted even after multiple attempts". The full matrix needs 13 macOS jobs, so both workflows scale macOS coverage by event. `.github/workflows/macos-plan.yml` makes the choice:
 
-- **Pull requests (smoke):** one macOS leg each for Tests, Install check and UI, on the newest Python and Node lines, and no macOS agent lifecycle legs. Ubuntu and Windows still run every version.
-- **Pushes to `main`, the weekly agents run, and manual runs (full):** every macOS leg. To run a smoke manual run, set the `macos` input to `smoke`.
+- **Pull requests and pushes to `main` (smoke):** one macOS leg each for Tests, Install check and UI, on the newest Python and Node lines, and no macOS agent lifecycle legs. Ubuntu and Windows still run every version.
+- **The nightly CI run, the weekly agents run, and manual runs (full):** every macOS leg. A macOS bug that a smoke run misses is caught within a day. To run a smoke manual run, set the `macos` input to `smoke`.
 - **The `ci:macos-full` label:** gives a pull request the full macOS matrix. Use it for changes to installers, paths, git or process handling. The label is read when the run starts, so you can add it and re-run instead of pushing again.
 
-Each workflow ends with a gate job, **CI result** and **Agent lifecycle result** (`.github/scripts/ci-gate.sh`). It fails if any other job failed, was cancelled or timed out, with one exception. On a pull request, a macOS job that GitHub never started (no runner was assigned) shows as a warning and does not block the PR. A macOS job that started and failed still blocks. Outside pull requests, every job counts. Require these two checks in branch protection rather than individual matrix legs, which come and go with the plan.
+Each workflow ends with a gate job, **CI result** and **Agent lifecycle result** (`.github/scripts/ci-gate.sh`). It fails if any other job failed, was cancelled or timed out, with one exception. On a pull request or a push to `main`, a macOS job that GitHub never started (no runner was assigned) shows as a warning and does not block. A macOS job that started and failed still blocks. In the nightly and manual full runs, every job counts, so the nightly run is the backstop for macOS coverage. Require these two checks in branch protection rather than individual matrix legs, which come and go with the plan.
 
 `.github/workflows/retry-unstarted-jobs.yml` re-runs a run's failed jobs, at most twice, when a job never got a runner. It does not retry when a job failed after it started, or when a newer run has replaced the run.
 

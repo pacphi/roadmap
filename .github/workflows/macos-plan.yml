@@ -11,9 +11,10 @@ name: macOS coverage plan
 #   and no macOS agent lifecycle legs. Ubuntu and Windows still run every version.
 # - full: every macOS leg.
 #
-# With macos=auto (the default), pull requests get smoke unless they carry the ci:macos-full label;
-# every other event (push to main, schedule, manual dispatch) gets full. The label is read when the
-# run starts, so after adding it you can re-run the workflow instead of pushing again.
+# With macos=auto (the default), pull requests and pushes to main get smoke, and a pull request
+# labelled ci:macos-full gets full. Scheduled runs (CI nightly, agents weekly) and manual dispatch
+# get full. The label is read when the run starts, so after adding it you can re-run the workflow
+# instead of pushing again.
 
 on:
   workflow_call:
@@ -75,9 +76,13 @@ jobs:
             auto|"")
               if [[ "$EVENT" == pull_request ]]; then
                 full=false
-                if gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.labels[].name' | grep -qx 'ci:macos-full'; then
+                # Capture first: with pipefail, `gh ... | grep -q` can miss a match through SIGPIPE.
+                labels="$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.labels[].name')"
+                if grep -qx 'ci:macos-full' <<< "$labels"; then
                   full=true
                 fi
+              elif [[ "$EVENT" == push ]]; then
+                full=false
               fi
               ;;
             *) echo "::error::macos must be auto, smoke or full, not '$REQUESTED'"; exit 1 ;;

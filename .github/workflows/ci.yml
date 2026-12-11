@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 2 * * *" # nightly 02:17 UTC: the full macOS matrix (see macos-plan.yml)
   workflow_dispatch:
     inputs:
       macos:
@@ -16,7 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # The event is part of the group so that a push to main and the nightly run never cancel each other.
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -27,7 +30,8 @@ env:
 # Actions are pinned to full commit SHAs (latest releases, verified 2026-12-10); Dependabot keeps them current.
 # Version policy: test the three newest in-support (non-EOL) lines of Python (3.13-3.15) and Node.js (22-26).
 # Single-version jobs use the newest line from .python-version and .nvmrc.
-# macOS: pull requests run only the newest-version macOS legs unless labelled ci:macos-full; see macos-plan.yml.
+# macOS: pull requests and pushes to main run only the newest-version macOS legs (all of them with the
+# ci:macos-full label); the nightly run and manual runs run every macOS leg. See macos-plan.yml.
 
 jobs:
   macos:
