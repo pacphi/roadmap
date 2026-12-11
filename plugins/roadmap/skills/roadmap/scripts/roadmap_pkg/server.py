@@ -48,6 +48,7 @@ from .cli_models import (
 from .analytics import compute_analytics
 from .commits import get_commit_diff, list_run_commits, summarize_run_commits
 from .git_ops import (
+    auto_commit_and_push_roadmap,
     ensure_roadmap_gitignored,
     git_short_head,
     is_git_repo,

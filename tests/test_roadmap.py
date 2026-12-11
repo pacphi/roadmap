@@ -1,4 +1,7 @@
-"""Automated test suite for scripts/roadmap.py and install.sh (stdlib unittest only)."""
+"""Unit and integration tests for the roadmap skill scripts (stdlib unittest only).
+
+Installer checks live in tests/test_install.py.
+"""
 
 from __future__ import annotations
 
@@ -17,9 +20,9 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT_PATH = REPO_ROOT / "scripts" / "roadmap.py"
-TEMPLATE_PATH = REPO_ROOT / "scripts" / "board_template.html"
-INSTALL_SH = REPO_ROOT / "install.sh"
+SKILL_DIR = REPO_ROOT / "plugins" / "roadmap" / "skills" / "roadmap"
+SCRIPT_PATH = SKILL_DIR / "scripts" / "roadmap.py"
+TEMPLATE_PATH = SKILL_DIR / "scripts" / "board_template.html"
 
 _spec = importlib.util.spec_from_file_location("roadmap_mod", SCRIPT_PATH)
 assert _spec and _spec.loader
@@ -605,25 +608,6 @@ class HttpServerIntegrationTests(unittest.TestCase):
         self.assertTrue(json.loads(ddata)["ok"])
 
 
-class InstallScriptTests(unittest.TestCase):
-    def test_install_sh_syntax_and_inplace_guard(self) -> None:
-        subprocess.run(["bash", "-n", str(INSTALL_SH)], check=True)
-        with tempfile.TemporaryDirectory() as td:
-            skills_root = Path(td)
-            cloned = skills_root / "roadmap"
-            (cloned / "scripts").mkdir(parents=True)
-            for rel in ("SKILL.md", "WORKFLOW.md", "install.sh", "scripts/roadmap.py", "scripts/board_template.html"):
-                (cloned / rel).write_bytes((REPO_ROOT / rel).read_bytes())
-            res = subprocess.run(
-                ["bash", str(cloned / "install.sh"), "--targets", str(skills_root)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertIn("in-place", res.stdout)
-            self.assertTrue((cloned / "SKILL.md").exists())
-
-
 from unittest import mock
 
 
@@ -775,7 +759,7 @@ class PlanApprovalGateTests(unittest.TestCase):
             self.assertIn(str(port), respawned[0])
 
     def test_modal_actions_force_poll_while_modal_is_open(self) -> None:
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         self.assertIn("async function pollBoardState(force = false)", tpl)
         self.assertIn("if (!force && (paused || activeId || agentsOpen || auditOpen || canvasDragging)) return;", tpl)
         self.assertIn('await pollBoardState(true); openModal(it.id, d.started ? "agent" : undefined);', tpl)
@@ -795,7 +779,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertIn("AUTONOMY & APPROVAL POLICY", prompts["builder"])
         self.assertIn("AUTONOMY & APPROVAL POLICY", prompts["tester"])
         self.assertEqual(roadmap._extract_tail_question(["Question: None"]), "")
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         self.assertIn("<strong>Question:</strong> ${esc(guide.question)}", tpl)
         self.assertIn("const hitlBlock = isAwaitingApproval ? `", tpl)
 
@@ -827,7 +811,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(rows_after[0]["blocked_reason"], "")
         self.assertEqual(rows_after[0]["blocked_resolve"], "")
 
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         self.assertIn('addAction("In Progress"', tpl)
         self.assertIn('form.id = "m-block-form"', tpl)
 
@@ -846,7 +830,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(rows[0]["comment_count"], 1)
         self.assertEqual(rows[0]["branch"], "roadmap/pl-01")
 
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         self.assertIn("jira-grid", tpl)
         self.assertIn("m-comment-input", tpl)
         self.assertIn("m-side-status", tpl)
@@ -901,7 +885,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(rs.get("state"), "awaiting_approval")
         self.assertIn("Do you approve the mockup?", rs.get("question", ""))
 
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         self.assertIn('openModal(it.id, "done")', tpl)
 
     def test_ui_mark_done_auto_merges_unmerged_ticket_branch(self) -> None:
@@ -1016,7 +1000,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         eff = roadmap.effective_models(saved)
         self.assertEqual(eff, {"planner": "opus", "builder": "gpt-6.2-sol", "tester": "gemini-4-neon-medium"})
 
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         for needle in ("ag-model-planner", "ag-model-builder", "ag-model-tester", "ag-refresh-models", "/api/models", "ag-mockup-first-btn"):
             self.assertIn(needle, tpl)
 
@@ -1078,7 +1062,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertIn("ROADMAP.md", committed_files)
         self.assertNotIn("scratch.tmp", committed_files)
 
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         self.assertIn("ag-auto-push-btn", tpl)
 
     def test_standalone_audit_parse_import_and_runner(self) -> None:
@@ -1171,7 +1155,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(act["pid"], os.getpid())
         ap.unlink(missing_ok=True)
 
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         for needle in (
             "ag-pane-pipeline",
             "ag-pane-automation",
@@ -1281,7 +1265,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertIn("DM-04", by_id_llm["DM-05"].depends_on)
 
     def test_ticket_category_pill_colors(self) -> None:
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         for needle in (
             ".badge-orange",
             ".badge-blue",
@@ -1338,7 +1322,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(spawned_ids, ["PR-01", "PR-03", "PR-04"])
 
         # Board template exposes 1-4 max parallel selector
-        tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         for needle in ("ag-max-parallel-btns", 'data-maxp="4"', "syncMaxParallelUI", "max_parallel: draftMaxParallel"):
             self.assertIn(needle, tpl)
 
@@ -1396,7 +1380,7 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(summary["unmerged_runs"], 1)
         self.assertEqual(summary["by_id"]["CM-01"]["count"], 2)
 
-        board_tpl = (Path(__file__).resolve().parent.parent / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        board_tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         for needle in ("view-commits", "commits-unmerged-pill", "commit-chip", "updateCommitsNavBadge"):
             self.assertIn(needle, board_tpl)
 
@@ -1434,10 +1418,6 @@ class PlanApprovalGateTests(unittest.TestCase):
             self.assertTrue(runner_mod._terminate_pid(12345, group=True))
         self.assertEqual(seen_cmds, [["taskkill", "/PID", "12345", "/T", "/F"]])
 
-        # Verify native Windows installer exists and copies roadmap_pkg + commits template
-        ps1 = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
-        for needle in ("scripts\\roadmap.py", "scripts\\roadmap_pkg", "commits_template.html", "-Uninstall"):
-            self.assertIn(needle, ps1)
 
     def test_derive_project_prefix_and_empty_audit_import(self) -> None:
         self.assertEqual(roadmap.derive_project_prefix("ForgeCMS"), "FC")
