@@ -1,0 +1,108 @@
+name: macOS coverage plan
+
+# Decides how many macOS jobs a run asks for. CI and Agent CLI lifecycle call it.
+#
+# GitHub lets an account run only 5 macOS jobs at once, shared across all of its repositories, and
+# macOS arm64 capacity is often short. A job that waits too long is cancelled before any step runs
+# ("The job was not acquired by Runner of type hosted even after multiple attempts"). The full
+# matrix asks for 13 macOS jobs, so on a pull request most of them used to wait, and many timed out.
+#
+# - smoke: one macOS leg per CI suite, on the newest Python and Node lines (.python-version, .nvmrc),
+#   and no macOS agent lifecycle legs. Ubuntu and Windows still run every version.
+# - full: every macOS leg.
+#
+# With macos=auto (the default), pull requests get smoke unless they carry the ci:macos-full label;
+# every other event (push to main, schedule, manual dispatch) gets full. The label is read when the
+# run starts, so after adding it you can re-run the workflow instead of pushing again.
+
+on:
+  workflow_call:
+    inputs:
+      macos:
+        description: "auto, smoke or full"
+        type: string
+        default: auto
+    outputs:
+      full:
+        description: "'true' when every macOS leg runs"
+        value: ${{ jobs.plan.outputs.full }}
+      python-exclude:
+        description: "JSON matrix exclude list for os x python jobs"
+        value: ${{ jobs.plan.outputs.python-exclude }}
+      node-exclude:
+        description: "JSON matrix exclude list for os x node jobs"
+        value: ${{ jobs.plan.outputs.node-exclude }}
+      agents-exclude:
+        description: "JSON matrix exclude list for os x agent jobs"
+        value: ${{ jobs.plan.outputs.agents-exclude }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+      python-exclude: ${{ steps.plan.outputs.python-exclude }}
+      node-exclude: ${{ steps.plan.outputs.node-exclude }}
+      agents-exclude: ${{ steps.plan.outputs.agents-exclude }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            .python-version
+            .nvmrc
+          sparse-checkout-cone-mode: false
+      - name: Choose smoke or full macOS coverage
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REQUESTED: ${{ inputs.macos }}
+        run: |
+          set -euo pipefail
+          full=true
+          case "$REQUESTED" in
+            full) ;;
+            smoke) full=false ;;
+            auto|"")
+              if [[ "$EVENT" == pull_request ]]; then
+                full=false
+                if gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.labels[].name' | grep -qx 'ci:macos-full'; then
+                  full=true
+                fi
+              fi
+              ;;
+            *) echo "::error::macos must be auto, smoke or full, not '$REQUESTED'"; exit 1 ;;
+          esac
+          # The version policy (tests/test_version_policy.py) keeps each matrix at the three newest
+          # lines with the newest pinned in .python-version / .nvmrc, so the older two follow from it.
+          FULL="$full" python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os, pathlib
+          full = os.environ["FULL"] == "true"
+          py = pathlib.Path(".python-version").read_text(encoding="utf-8").strip()
+          major, minor = (int(p) for p in py.split(".")[:2])
+          node = int(pathlib.Path(".nvmrc").read_text(encoding="utf-8").strip().lstrip("v").split(".")[0])
+          mac = "macos-latest"
+          older_py = [f"{major}.{minor - i}" for i in (1, 2)]
+          older_node = [str(node - 2 * i) for i in (1, 2)]
+          def excl(key, values):
+              return [] if full else [{"os": mac, key: v} for v in values]
+          print(f"full={str(full).lower()}")
+          print("python-exclude=" + json.dumps(excl("python", older_py)))
+          print("node-exclude=" + json.dumps(excl("node", older_node)))
+          print("agents-exclude=" + json.dumps([] if full else [{"os": mac}]))
+          EOF
+          {
+            echo "### macOS coverage: $([[ $full == true ]] && echo full || echo smoke)"
+            echo
+            echo "Event \`$EVENT\`, requested \`${REQUESTED:-auto}\`. Add the \`ci:macos-full\` label to a pull request, then re-run, for every macOS leg."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_OUTPUT"

@@ -81,13 +81,25 @@ cd plugins/roadmap && claude plugin eval . --trust-plugin --scaffold --allow-too
 
 - **Lint:** actionlint, ruff, byte-compilation, shell syntax, and a parse check of the embedded board JavaScript.
 - **Plugin:** `claude plugin validate --strict` for the marketplace and the plugin.
-- **Tests:** all Python suites on Ubuntu, macOS and Windows × Python 3.13, 3.14 and 3.15, with coverage.
+- **Tests:** all Python suites on Ubuntu, macOS and Windows × Python 3.13, 3.14 and 3.15, with coverage (macOS coverage depends on the event; see below).
 - **Install check:** on Ubuntu, macOS and Windows × Node.js 22, 24 and 26 (the Claude Code CLI runs on Node). It installs from the GitHub marketplace and from the local checkout, smoke-tests the installed copy, upgrades, uninstalls, and runs `install.sh` / `install.ps1` (including under Windows PowerShell 5.1).
 - **UI:** the Playwright suite on Ubuntu, macOS and Windows × Node.js 22, 24 and 26.
 
 Every action is pinned to a full commit SHA, with the release tag in a trailing comment.
 
 `.github/workflows/agents.yml` runs the agent lifecycle suite for claude, codex, agy and grok on Ubuntu, macOS and Windows. It runs on every push and pull request, and weekly so that a new CLI release that breaks the skill is caught before users hit it.
+
+### macOS coverage
+
+GitHub runs at most 5 macOS jobs at once per account, and macOS runners are often short of capacity. A job that waits too long is cancelled before it starts, with the annotation "The job was not acquired by Runner of type hosted even after multiple attempts". The full matrix needs 13 macOS jobs, so both workflows scale macOS coverage by event. `.github/workflows/macos-plan.yml` makes the choice:
+
+- **Pull requests (smoke):** one macOS leg each for Tests, Install check and UI, on the newest Python and Node lines, and no macOS agent lifecycle legs. Ubuntu and Windows still run every version.
+- **Pushes to `main`, the weekly agents run, and manual runs (full):** every macOS leg. To run a smoke manual run, set the `macos` input to `smoke`.
+- **The `ci:macos-full` label:** gives a pull request the full macOS matrix. Use it for changes to installers, paths, git or process handling. The label is read when the run starts, so you can add it and re-run instead of pushing again.
+
+Each workflow ends with a gate job, **CI result** and **Agent lifecycle result**. It fails if any other job failed or was cancelled. Require these two in branch protection rather than individual matrix legs, which come and go with the plan.
+
+`.github/workflows/retry-unstarted-jobs.yml` re-runs a run's failed jobs, at most twice, when a job never got a runner. It does not retry when a job failed after it started, or when a newer run has replaced the run.
 
 `.github/workflows/skill-evals.yml` runs the LLM evals weekly and on demand, when an `ANTHROPIC_API_KEY` repository secret is set.
 
