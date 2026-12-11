@@ -241,6 +241,33 @@ class WindowsPortabilityTests(unittest.TestCase):
         self.assertEqual(split_command_line("python3 -c 'print(1)' 'a b'", posix=True),
                          ["python3", "-c", "print(1)", "a b"])
 
+    def test_reap_removes_empty_leftover_worktree_dir(self) -> None:
+        """Windows: git unregisters the worktree and deletes its files but the directory survives."""
+        from roadmap_pkg import runner
+        cli = RoadmapCli()
+        try:
+            cli.write(GREENFIELD)
+            wt = roadmap.ensure_ticket_worktree(cli.repo, "AA-01")[0]
+            git(cli.repo, "worktree", "remove", "--force", str(wt))
+            (wt / "nested" / "empty").mkdir(parents=True)  # what Windows leaves behind
+            roadmap.set_item_status(cli.roadmap, "AA-01", "done", None)
+            runner._reap_finished_worktree(cli.roadmap, "AA-01")
+            self.assertFalse(wt.exists())
+        finally:
+            cli.close()
+
+    def test_empty_dir_cleanup_never_deletes_files(self) -> None:
+        from roadmap_pkg import runner
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "wt"
+            (root / "a" / "b").mkdir(parents=True)
+            (root / "a" / "keep.txt").write_text("x", encoding="utf-8")
+            self.assertFalse(runner._remove_empty_dirs(root))
+            self.assertTrue((root / "a" / "keep.txt").is_file())
+            (root / "a" / "keep.txt").unlink()
+            self.assertTrue(runner._remove_empty_dirs(root))
+            self.assertFalse(root.exists())
+
     def test_board_server_starts_from_repo_root(self) -> None:
         """The detached server must not inherit the caller's cwd (e.g. a ticket worktree)."""
         from unittest import mock

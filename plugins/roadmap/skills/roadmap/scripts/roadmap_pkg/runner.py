@@ -781,8 +781,31 @@ def _reap_finished_worktree(roadmap_path: Path, item_id: str) -> None:
                      ["branch", "-d", worktree_branch_for(item.id)]):
             subprocess.run(["git", "-C", str(repo_root), *args], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=False)
+        # On Windows git can delete a worktree's files and unregister it, yet fail to remove the
+        # directory itself while another process still has it as its working directory. Git then
+        # no longer treats it as a worktree, so only an empty directory is left: remove it.
+        _remove_empty_dirs(wt)
     except Exception:
         pass
+
+
+def _remove_empty_dirs(root: Path) -> bool:
+    """Delete `root` if it holds nothing but (nested) empty directories. Never deletes a file."""
+    if not root.is_dir() or root.is_symlink():
+        return False
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        if filenames:
+            return False
+        for name in dirnames:
+            try:
+                (Path(dirpath) / name).rmdir()
+            except OSError:
+                return False
+    try:
+        root.rmdir()
+    except OSError:
+        return False
+    return True
 
 
 def _run_ticket_pipeline(roadmap_path: Path, item_id: str, *, skip_planner: bool = False) -> int:
