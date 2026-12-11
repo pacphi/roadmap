@@ -12,7 +12,9 @@ For one agent CLI at a time, in a throwaway home directory:
  8. uninstall the skill, and check the CLI no longer discovers it;
  9. uninstall the CLI, and check doctor reports it missing with an install hint.
 
-Nothing here signs in to an agent or makes a model call.
+Nothing here signs in to an agent or makes a model call. Everything happens in a throwaway home
+directory, except codex on Windows: Codex finds the home folder through the Windows profile API, so
+that combination uses the real profile and runs only on CI runners.
 
 Opt-in, because it downloads the CLIs: set ROADMAP_AGENT_LIFECYCLE to a comma-separated
 list of agents (claude, codex, agy, grok) or `all`. CI runs it in .github/workflows/agents.yml.
@@ -55,17 +57,18 @@ def _exe_names(name: str) -> tuple[str, ...]:
 class Machine:
     """A throwaway user account: its own home, npm prefix and PATH, with no agent CLI on it."""
 
-    def __init__(self, agent: str) -> None:
+    def __init__(self, agent: str, *, real_home: bool = False) -> None:
         parent = os.environ.get("RUNNER_TEMP") or None
         self._tmp = tempfile.TemporaryDirectory(prefix=f"roadmap-{agent}-", dir=parent, ignore_cleanup_errors=True)
         self.base = Path(self._tmp.name).resolve()
-        self.home = self.base / "home"
+        self.real_home = real_home
+        self.home = Path(os.environ["USERPROFILE"]).resolve() if real_home else self.base / "home"
         self.npm_prefix = self.base / "npm"
         self.tools = self.base / "tools"
         for d in (self.home, self.npm_prefix, self.tools):
-            d.mkdir(parents=True)
-        self.local_appdata = self.home / "AppData" / "Local"
-        self.local_appdata.mkdir(parents=True)
+            d.mkdir(parents=True, exist_ok=True)
+        self.local_appdata = Path(os.environ["LOCALAPPDATA"]) if real_home else self.home / "AppData" / "Local"
+        self.local_appdata.mkdir(parents=True, exist_ok=True)
         self.bin_dirs = [
             self.npm_prefix if IS_WINDOWS else self.npm_prefix / "bin",
             self.home / ".local" / "bin",
@@ -74,12 +77,15 @@ class Machine:
             self.tools,
         ]
         self.env = os.environ.copy()
+        if not real_home:
+            self.env.update({
+                "HOME": str(self.home),
+                "USERPROFILE": str(self.home),
+                "LOCALAPPDATA": str(self.local_appdata),
+                "APPDATA": str(self.home / "AppData" / "Roaming"),
+            })
         self.env.update({
-            "HOME": str(self.home),
-            "USERPROFILE": str(self.home),
             "ROADMAP_INSTALL_HOME": str(self.home),
-            "LOCALAPPDATA": str(self.local_appdata),
-            "APPDATA": str(self.home / "AppData" / "Roaming"),
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "XDG_DATA_HOME": str(self.home / ".local" / "share"),
             "XDG_CACHE_HOME": str(self.home / ".cache"),
@@ -92,7 +98,7 @@ class Machine:
         })
         for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ROADMAP_AGENT_CMD", "GROK_BIN_DIR"):
             self.env.pop(key, None)
-        if IS_WINDOWS:
+        if IS_WINDOWS and not real_home:
             drive, rest = os.path.splitdrive(str(self.home))
             self.env.update({"HOMEDRIVE": drive, "HOMEPATH": rest or "\\"})
         self.env["PATH"] = os.pathsep.join([str(d) for d in self.bin_dirs] + self._system_path())
@@ -242,8 +248,17 @@ class _AgentLifecycle:
     agent = ""
 
     def setUp(self) -> None:
-        self.m = Machine(self.agent)
+        # Codex on Windows finds the home folder through the Windows profile API and ignores
+        # USERPROFILE, so it never looks in a throwaway home. There the lifecycle has to use the real
+        # profile, which is only acceptable on a disposable CI runner.
+        real_home = IS_WINDOWS and self.agent == "codex"
+        if real_home and os.environ.get("GITHUB_ACTIONS") != "true":
+            self.skipTest("codex on Windows reads the real profile folder; this runs only on CI runners")
+        self.m = Machine(self.agent, real_home=real_home)
         self.addCleanup(self.m.close)
+        if real_home:
+            leftovers = [d for d in skill_dirs_agent_reads(self.m, self.agent) if (d / "roadmap").exists()]
+            self.assertEqual(leftovers, [], "the runner's profile already has a /roadmap skill")
         self.repo = self.m.base / "demo"
         init_git_repo(self.repo)
         (self.repo / "ROADMAP.md").write_text(
