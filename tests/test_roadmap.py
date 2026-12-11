@@ -381,6 +381,31 @@ class WorktreeSafetyTests(unittest.TestCase):
         self.assertFalse((repo / ".roadmap" / "worktrees" / "RM-01").exists())
 
 
+class ContentSecurityPolicyTests(unittest.TestCase):
+    def test_hashed_inline_csp_allows_exactly_the_inline_blocks(self) -> None:
+        import base64
+        import hashlib
+        from roadmap_pkg import server as server_mod
+
+        def sha(text: str) -> str:
+            return "'sha256-" + base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode() + "'"
+
+        doc = "<html><style>\nbody{color:red}\n</style><p>x</p><script>\nconsole.log(1)\n</script></html>"
+        csp = server_mod._hashed_inline_csp(doc)
+        self.assertIn(f"script-src {sha(chr(10) + 'console.log(1)' + chr(10))};", csp)
+        self.assertIn(f"style-src-elem {sha(chr(10) + 'body{color:red}' + chr(10))};", csp)
+        self.assertNotRegex(csp, r"script-src[^;]*unsafe-inline")
+        self.assertIn("default-src 'none'", csp)
+        # A document with no inline blocks allows no script at all
+        self.assertIn("script-src 'none'", server_mod._hashed_inline_csp("<p>plain</p>"))
+
+    def test_nonce_only_tags_bare_script_and_style(self) -> None:
+        from roadmap_pkg import server as server_mod
+
+        out = server_mod._with_csp_nonce('<style>a{}</style><script>x()</script><script src="/x.js"></script>', "N1")
+        self.assertEqual(out, '<style nonce="N1">a{}</style><script nonce="N1">x()</script><script src="/x.js"></script>')
+
+
 class HttpServerIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -586,6 +611,33 @@ class HttpServerIntegrationTests(unittest.TestCase):
         status, _, data = self._req("GET", "/api/ticket/RM-01/comments")
         self.assertEqual(status, 200)
         self.assertTrue(any(c["body"] == "Use throwaway site only" for c in json.loads(data)["comments"]))
+
+        # Every HTML page carries a nonce-based CSP that matches its inline <script>/<style> tags
+        nonces = set()
+        for page in ("/", "/commits", "/analytics"):
+            status, hdrs, body = self._req("GET", page)
+            self.assertEqual(status, 200, page)
+            csp = hdrs.get("content-security-policy", "")
+            m = re.search(r"script-src 'nonce-([A-Za-z0-9_-]+)';", csp)
+            self.assertIsNotNone(m, f"{page}: {csp}")
+            nonce = m.group(1)
+            nonces.add(nonce)
+            self.assertIn("default-src 'none'", csp)
+            self.assertIn("connect-src 'self'", csp)
+            self.assertIn("frame-ancestors 'none'", csp)
+            self.assertNotIn("unsafe-eval", csp)
+            self.assertNotRegex(csp, r"script-src[^;]*unsafe-inline")
+            text = body.decode("utf-8")
+            self.assertIn(f'<script nonce="{nonce}">', text)
+            self.assertIn(f'<style nonce="{nonce}">', text)
+            self.assertNotIn("<script>", text)
+        self.assertEqual(len(nonces), 3, "nonce must be fresh per response")
+        # The static board.html written to disk is unchanged (no nonce)
+        self.assertNotIn("nonce=", (self.root / ".roadmap" / "board.html").read_text(encoding="utf-8"))
+        # Error pages produced by BaseHTTPRequestHandler.send_error get the locked-down fallback policy
+        status, hdrs, _ = self._req("PUT", "/")
+        self.assertEqual(status, 501)
+        self.assertEqual(hdrs.get("content-security-policy"), "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
         # Mockup served with sandbox CSP and nosniff (including URL-encoded filenames)
         status, hdrs, _ = self._req("GET", "/api/mockup/RM-01/rm-01.html")

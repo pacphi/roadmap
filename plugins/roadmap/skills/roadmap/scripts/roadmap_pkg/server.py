@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import hashlib
 import hmac
@@ -106,6 +107,49 @@ def _safe_json_for_html(obj: object) -> str:
         .replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
+    )
+
+
+# --- Content-Security-Policy -------------------------------------------------
+# Each served page (board, /commits, /analytics) has exactly one inline <style> and one inline
+# <script>; they get a fresh per-response nonce, so no other script can run. The templates set
+# many style="..." attributes, several from innerHTML with computed values (bar widths, colours),
+# so style-src-attr must stay 'unsafe-inline'; attributes cannot run script. fetch() and
+# EventSource only go to the same origin (connect-src 'self').
+_CSP_COMMON = "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+# Fallback for any text/html response that does not set its own policy (e.g. send_error pages).
+_CSP_FALLBACK_HTML = f"default-src 'none'; {_CSP_COMMON}"
+_INLINE_BLOCK_RE = re.compile(r"<(script|style)>(.*?)</\1>", re.S | re.I)
+
+
+def _new_csp_nonce() -> str:
+    return secrets.token_urlsafe(18)
+
+
+def _page_csp(nonce: str) -> str:
+    n = f"'nonce-{nonce}'"
+    return (
+        f"default-src 'none'; script-src {n}; style-src {n}; style-src-elem {n}; "
+        f"style-src-attr 'unsafe-inline'; connect-src 'self'; {_CSP_COMMON}"
+    )
+
+
+def _with_csp_nonce(html_str: str, nonce: str) -> str:
+    """Add nonce="..." to the page's bare <script> and <style> opening tags."""
+    return re.sub(r"<(script|style)>", lambda m: f'<{m.group(1)} nonce="{nonce}">', html_str)
+
+
+def _hashed_inline_csp(html_str: str) -> str:
+    """Policy for a static HTML file: allow exactly its own inline <script>/<style> blocks by hash."""
+    hashes: dict[str, list[str]] = {"script": [], "style": []}
+    for m in _INLINE_BLOCK_RE.finditer(html_str):
+        digest = base64.b64encode(hashlib.sha256(m.group(2).encode("utf-8")).digest()).decode("ascii")
+        hashes[m.group(1).lower()].append(f"'sha256-{digest}'")
+    script_src = " ".join(hashes["script"]) or "'none'"
+    style_src = " ".join(hashes["style"]) or "'none'"
+    return (
+        f"default-src 'none'; script-src {script_src}; style-src {style_src}; style-src-elem {style_src}; "
+        f"style-src-attr 'unsafe-inline'; {_CSP_COMMON}"
     )
 
 
@@ -323,6 +367,36 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
         def log_message(self, fmt: str, *args: object) -> None:
             return
 
+        # Track the headers of the current response so end_headers() can guarantee that every
+        # text/html response carries a Content-Security-Policy (including send_error pages).
+        def send_response(self, code: int, message: str | None = None) -> None:
+            self._resp_ctype = ""
+            self._resp_has_csp = False
+            super().send_response(code, message)
+
+        def send_header(self, keyword: str, value: str) -> None:
+            k = keyword.lower()
+            if k == "content-type":
+                self._resp_ctype = value.strip().lower()
+            elif k == "content-security-policy":
+                self._resp_has_csp = True
+            super().send_header(keyword, value)
+
+        def end_headers(self) -> None:
+            if getattr(self, "_resp_ctype", "").startswith("text/html") and not getattr(self, "_resp_has_csp", False):
+                super().send_header("Content-Security-Policy", _CSP_FALLBACK_HTML)
+            super().end_headers()
+
+        def _send_page(self, html_str: str) -> None:
+            nonce = _new_csp_nonce()
+            body = _with_csp_nonce(html_str, nonce).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", _page_csp(nonce))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
         def _send_json(self, status: int, data: object) -> None:
             payload = json.dumps(data, ensure_ascii=True).encode("utf-8")
             self.send_response(status)
@@ -422,6 +496,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                         self.send_response(200)
                         self.send_header("Content-Type", "text/html; charset=utf-8")
                         self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Content-Security-Policy", _hashed_inline_csp(body.decode("utf-8", "replace")))
                         if download:
                             safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", hp.name) or "audit-report.html"
                             self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
@@ -639,26 +714,11 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                             break
                     stop_event.wait(0.25)
             elif path in ("/", "/board.html"):
-                body = regenerate(include_token=True).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_page(regenerate(include_token=True))
             elif path in ("/commits", "/commits.html"):
-                body = render_commits_html(repo_root.name, api_token=session_token).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_page(render_commits_html(repo_root.name, api_token=session_token))
             elif path in ("/analytics", "/analytics.html"):
-                body = render_analytics_html(repo_root.name, api_token=session_token).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_page(render_analytics_html(repo_root.name, api_token=session_token))
             elif path == "/api/analytics":
                 qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 rng = (qs.get("range") or ["14d"])[0].strip() or "14d"
