@@ -201,9 +201,14 @@ def ensure_server_running(roadmap_path: Path) -> str:
 
     port = _pick_free_port(47950)
     cmd = [sys.executable, "-B", str(ROADMAP_SCRIPT), "serve", str(roadmap_path.resolve()), "--port", str(port)]
+    # Run the long-lived server from the repo root, never from the caller's directory: an agent
+    # calls `finish` from inside a ticket worktree, and on Windows a server whose working
+    # directory is that worktree would keep it from ever being removed.
+    server_cwd = str(roadmap_path.resolve().parent)
     if sys.platform.startswith("linux") and shutil.which("setsid"):
         subprocess.run(
             ["setsid", "-f", *cmd],
+            cwd=server_cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -212,6 +217,7 @@ def ensure_server_running(roadmap_path: Path) -> str:
     else:
         proc = subprocess.Popen(
             cmd,
+            cwd=server_cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

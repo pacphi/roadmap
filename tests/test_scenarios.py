@@ -240,6 +240,33 @@ class WindowsPortabilityTests(unittest.TestCase):
         self.assertEqual(split_command_line("python3 -c 'print(1)' 'a b'", posix=True),
                          ["python3", "-c", "print(1)", "a b"])
 
+    def test_board_server_starts_from_repo_root(self) -> None:
+        """The detached server must not inherit the caller's cwd (e.g. a ticket worktree)."""
+        from unittest import mock
+
+        from roadmap_pkg import runner
+        cli = RoadmapCli()
+        try:
+            cli.write(GREENFIELD)
+            elsewhere = cli.repo / "sub"
+            elsewhere.mkdir()
+            calls = []
+            fake = mock.MagicMock()
+            with mock.patch.object(runner.subprocess, "run", side_effect=lambda *a, **k: calls.append(k) or fake), \
+                    mock.patch.object(runner.subprocess, "Popen", side_effect=lambda *a, **k: calls.append(k) or fake), \
+                    mock.patch.object(runner, "_server_alive", return_value=False), \
+                    mock.patch.object(runner.time, "sleep"):
+                old = os.getcwd()
+                os.chdir(elsewhere)
+                try:
+                    runner.ensure_server_running(cli.roadmap)
+                finally:
+                    os.chdir(old)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(Path(calls[0]["cwd"]), cli.repo.resolve())
+        finally:
+            cli.close()
+
     def test_finished_ticket_worktree_is_reaped(self) -> None:
         """`finish` runs inside the worktree; on Windows its removal is retried after the agent exits."""
         from roadmap_pkg import runner
