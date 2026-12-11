@@ -79,8 +79,10 @@ def main() -> int:
         d for d in env.get("PATH", "").split(os.pathsep)
         if d and not any(shutil.which(c, path=d) for c in ("claude", "codex", "agy", "grok"))
     )
+    server_log = tmp / "server.log"
+    log_fh = open(server_log, "wb")
     proc = subprocess.Popen([sys.executable, str(SCRIPT), "serve", str(repo / "ROADMAP.md"), "--port", str(port)],
-                            cwd=repo, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            cwd=repo, env=env, stdout=log_fh, stderr=subprocess.STDOUT)
 
     def shutdown(*_a) -> None:
         proc.terminate()
@@ -88,6 +90,7 @@ def main() -> int:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+        log_fh.close()
         shutil.rmtree(tmp, ignore_errors=True)
         sys.exit(0)
 
@@ -97,16 +100,33 @@ def main() -> int:
         signal.signal(signal.SIGBREAK, shutdown)
 
     url = f"http://127.0.0.1:{port}"
-    deadline = time.time() + 30
+    # Never consult system/env proxies for the loopback health check.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    started, last_error = False, "timed out"
+    # Give up before the Playwright fixture's own 30 s timeout so this diagnosis reaches the test log.
+    deadline = time.time() + 25
     while time.time() < deadline:
+        if proc.poll() is not None:
+            last_error = f"server exited with code {proc.returncode}"
+            break
         try:
-            with urllib.request.urlopen(url + "/health", timeout=1) as r:
+            with opener.open(url + "/health", timeout=1) as r:
                 if r.status == 200:
+                    started = True
                     break
+        except OSError as exc:
+            last_error = f"timed out; last health check error: {exc!r}"
+        time.sleep(0.1)
+    if not started:
+        log_fh.flush()
+        tail = server_log.read_text(encoding="utf-8", errors="replace")[-4000:]
+        # stderr is inherited by the Playwright worker, so this shows up in the CI log.
+        print(f"serve_fixture: board server did not start ({last_error}) on {sys.platform}, "
+              f"python {sys.version.split()[0]}\n--- server output ---\n{tail}", file=sys.stderr, flush=True)
+        try:
+            print(json.dumps({"error": f"server did not start: {last_error}"}), flush=True)
         except OSError:
-            time.sleep(0.1)
-    else:
-        print(json.dumps({"error": "server did not start"}), flush=True)
+            pass
         shutdown()
     print(json.dumps({"url": url, "repo": str(repo), "roadmap": str(repo / "ROADMAP.md")}), flush=True)
     try:

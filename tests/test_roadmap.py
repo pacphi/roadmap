@@ -419,29 +419,41 @@ class HttpServerIntegrationTests(unittest.TestCase):
         (mockups / "rm-01.html").write_text("<h1>Mockup</h1>", encoding="utf-8")
         (mockups / "rm-01 preview.html").write_text("<h1>Spaced Mockup</h1>", encoding="utf-8")
         self.port = _free_port()
+        self.server_log = open(self.root / "server.log", "wb")
         self.proc = subprocess.Popen(
             [sys.executable, str(SCRIPT_PATH), "serve", str(self.rm), "--port", str(self.port)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=self.server_log,
+            stderr=subprocess.STDOUT,
             env=os.environ.copy(),
         )
-        deadline = time.time() + 5.0
-        while time.time() < deadline:
+        # Slow CI runners (macOS) can take a while to start Python; wait generously, then fail loudly.
+        started, last_error = False, ""
+        deadline = time.time() + 30.0
+        while time.time() < deadline and self.proc.poll() is None:
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=0.5)
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
                 conn.request("GET", "/health", headers={"Host": f"127.0.0.1:{self.port}"})
                 if conn.getresponse().status == 200:
                     conn.close()
+                    started = True
                     break
-            except OSError:
+            except OSError as exc:
+                last_error = repr(exc)
                 time.sleep(0.1)
+        if not started:
+            self.server_log.flush()
+            output = (self.root / "server.log").read_text(encoding="utf-8", errors="replace")[-3000:]
+            self.tearDown()
+            self.fail(f"board server did not start (exit={self.proc.returncode}, last error={last_error})\n{output}")
 
     def tearDown(self) -> None:
-        self.proc.terminate()
-        try:
-            self.proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.server_log.close()
         if self.old_state is None:
             os.environ.pop("ROADMAP_STATE_DIR", None)
         else:
@@ -459,6 +471,16 @@ class HttpServerIntegrationTests(unittest.TestCase):
         resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
         conn.close()
         return resp.status, resp_hdrs, data
+
+    def test_rejected_post_with_large_body_still_gets_its_response(self) -> None:
+        # The server rejects this before reading the body; it must drain it so the close is a FIN,
+        # not an RST that makes macOS drop the 403 before the client reads it.
+        body = b'{"pad":"' + b"x" * (512 * 1024) + b'"}'
+        for _ in range(3):
+            status, _, _ = self._req("POST", "/api/auto-start", headers={"Content-Type": "application/json"}, body=body)
+            self.assertEqual(status, 403)
+        status, _, _ = self._req("GET", "/health")
+        self.assertEqual(status, 200)
 
     def test_host_csrf_csp_and_state_endpoints(self) -> None:
         # Bad Host rejected (DNS rebinding protection)
@@ -1611,6 +1633,32 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertIn("--disable-slash-commands", c_off)
         self.assertNotIn("--disable-slash-commands", a_on)
         self.assertIn("--disable-slash-commands", a_off)
+
+
+
+class DrainUnreadBodyTests(unittest.TestCase):
+    def test_reads_only_the_unconsumed_rest_of_the_body(self) -> None:
+        import io
+        rfile = io.BytesIO(b"a" * 100 + b"NEXT")
+        rfile.read(30)
+        self.assertEqual(roadmap.drain_unread_body(rfile, "100", 30), 70)
+        self.assertEqual(rfile.read(), b"NEXT")
+
+    def test_nothing_to_drain(self) -> None:
+        import io
+        for length in (None, "", "0", "abc", "10"):
+            rfile = io.BytesIO(b"0123456789")
+            consumed = 10 if length == "10" else 0
+            if consumed:
+                rfile.read(10)
+            self.assertEqual(roadmap.drain_unread_body(rfile, length, consumed), 0)
+
+    def test_drain_is_capped_and_stops_at_eof(self) -> None:
+        import io
+        big = io.BytesIO(b"x" * (roadmap._MAX_DRAIN_BYTES + 5000))
+        self.assertEqual(roadmap.drain_unread_body(big, str(10 * roadmap._MAX_DRAIN_BYTES), 0), roadmap._MAX_DRAIN_BYTES)
+        short = io.BytesIO(b"x" * 10)
+        self.assertEqual(roadmap.drain_unread_body(short, "1000", 0), 10)
 
 
 if __name__ == "__main__":

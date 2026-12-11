@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import shutil
+import socketserver
 import subprocess
 import sys
 import threading
@@ -325,6 +326,53 @@ def open_uri(uri: str, local_path: Path | None = None) -> None:
         threading.Thread(target=proc.wait, daemon=True).start()
 
 
+# Request bodies larger than this are not drained after the response (the API never needs them).
+_MAX_DRAIN_BYTES = 1024 * 1024
+
+
+def drain_unread_body(rfile, content_length: str | None, consumed: int, connection=None) -> int:
+    """Read the part of a request body the handler did not consume; return how many bytes were read.
+
+    Closing a socket with unread received data makes the OS send a TCP RST, and macOS then discards
+    the response the client has not read yet (e.g. /api/restart, /api/shutdown, and every
+    early-rejected POST). Drain up to _MAX_DRAIN_BYTES; beyond that, just close.
+    """
+    try:
+        length = int(content_length or 0)
+    except ValueError:
+        return 0
+    remaining = min(length, _MAX_DRAIN_BYTES) - consumed
+    drained = 0
+    if remaining <= 0:
+        return 0
+    try:
+        if connection is not None:
+            connection.settimeout(2.0)
+        while remaining > 0:
+            chunk = rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            drained += len(chunk)
+    except OSError:
+        pass
+    return drained
+
+
+class _BoardHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer without the reverse-DNS lookup in server_bind.
+
+    HTTPServer.server_bind calls socket.getfqdn(host), which can block for many seconds on macOS
+    (mDNS lookups) while the socket is bound but not yet serving. The name is never used here.
+    """
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
+
+
 def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
     repo_root = roadmap_path.resolve().parent
     board_path = repo_root / ".roadmap" / "board.html"
@@ -411,6 +459,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
             except ValueError:
                 length = 0
             raw = self.rfile.read(length)
+            self._body_consumed = getattr(self, "_body_consumed", 0) + len(raw)
             if not raw and allow_empty:
                 return {}, True
             try:
@@ -758,6 +807,17 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                 self.end_headers()
 
         def do_POST(self) -> None:
+            self._body_consumed = 0
+            try:
+                self._do_post()
+            finally:
+                self._drain_request_body()
+
+        def _drain_request_body(self) -> None:
+            drain_unread_body(self.rfile, self.headers.get("Content-Length"),
+                              getattr(self, "_body_consumed", 0), self.connection)
+
+        def _do_post(self) -> None:
             if not self._validate_host():
                 return
             if not self._validate_post_request():
@@ -1089,7 +1149,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                 self.send_response(404)
                 self.end_headers()
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = _BoardHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True
     sp = server_state_path(roadmap_path)
     write_text_atomic(
