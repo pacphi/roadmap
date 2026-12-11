@@ -31,6 +31,8 @@ DOCS = [
     SKILL_DIR / "audit" / "SKILL.md",
     SKILL_DIR / "audit" / "WORKFLOW.md",
     REPO_ROOT / "README.md",
+    REPO_ROOT / "AGENTS.md",
+    *sorted((REPO_ROOT / "docs").glob("*.md")),
 ]
 
 

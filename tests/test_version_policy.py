@@ -51,7 +51,7 @@ class PythonPolicyTests(unittest.TestCase):
         script = (SKILL_DIR / "scripts" / "roadmap.py").read_text(encoding="utf-8")
         self.assertIn(f"MIN_PYTHON = {PY_MIN!r}", script)
         floor = f"Python {PY_MIN[0]}.{PY_MIN[1]}+"
-        for doc in (REPO_ROOT / "README.md", SKILL_DIR / "SKILL.md"):
+        for doc in (REPO_ROOT / "README.md", REPO_ROOT / "docs" / "prerequisites.md", SKILL_DIR / "SKILL.md"):
             self.assertIn(floor, doc.read_text(encoding="utf-8"), doc.name)
 
 
@@ -77,7 +77,8 @@ class NodePolicyTests(unittest.TestCase):
         self.assertIn(f"const MIN_NODE_MAJOR = {NODE_MIN};", config)
 
     def test_readme_documents_floor(self) -> None:
-        self.assertIn(f"Node.js {NODE_MIN}+", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn(f"Node.js {NODE_MIN}+", (REPO_ROOT / "docs" / "prerequisites.md").read_text(encoding="utf-8"))
+        self.assertIn(f"Node {NODE_MIN}+", (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

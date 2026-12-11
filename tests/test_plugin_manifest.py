@@ -151,7 +151,7 @@ class SkillPackagingTests(unittest.TestCase):
             self.assertIn(rel, files)
 
     def test_markdown_links_resolve(self) -> None:
-        for md in [REPO_ROOT / "README.md", *SKILL_DIR.rglob("*.md")]:
+        for md in [REPO_ROOT / "README.md", REPO_ROOT / "AGENTS.md", *(REPO_ROOT / "docs").glob("*.md"), *SKILL_DIR.rglob("*.md")]:
             text = md.read_text(encoding="utf-8")
             for target in re.findall(r"\]\(([^)\s#]+)\)", text) + re.findall(r'<img src="([^"]+)"', text):
                 if re.match(r"^[a-z]+://|^mailto:", target):
