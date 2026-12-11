@@ -97,7 +97,7 @@ GitHub runs at most 5 macOS jobs at once per account, and macOS runners are ofte
 - **Pushes to `main`, the weekly agents run, and manual runs (full):** every macOS leg. To run a smoke manual run, set the `macos` input to `smoke`.
 - **The `ci:macos-full` label:** gives a pull request the full macOS matrix. Use it for changes to installers, paths, git or process handling. The label is read when the run starts, so you can add it and re-run instead of pushing again.
 
-Each workflow ends with a gate job, **CI result** and **Agent lifecycle result**. It fails if any other job failed or was cancelled. Require these two in branch protection rather than individual matrix legs, which come and go with the plan.
+Each workflow ends with a gate job, **CI result** and **Agent lifecycle result** (`.github/scripts/ci-gate.sh`). It fails if any other job failed, was cancelled or timed out, with one exception. On a pull request, a macOS job that GitHub never started (no runner was assigned) shows as a warning and does not block the PR. A macOS job that started and failed still blocks. Outside pull requests, every job counts. Require these two checks in branch protection rather than individual matrix legs, which come and go with the plan.
 
 `.github/workflows/retry-unstarted-jobs.yml` re-runs a run's failed jobs, at most twice, when a job never got a runner. It does not retry when a job failed after it started, or when a newer run has replaced the run.
 

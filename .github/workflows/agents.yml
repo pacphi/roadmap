@@ -81,10 +81,15 @@ jobs:
     needs: [macos, lifecycle]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     steps:
-      - name: Every job passed
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+      - name: Every job passed (macOS jobs GitHub never started do not block pull requests)
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: |
-          echo "$RESULTS"
-          python3 -c 'import json, os, sys; r = json.loads(os.environ["RESULTS"]); sys.exit(any(x not in ("success", "skipped") for x in r))'
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/ci-gate.sh

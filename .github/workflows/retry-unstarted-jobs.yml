@@ -59,8 +59,10 @@ jobs:
           # Failed or cancelled jobs of this attempt: id, number of steps that ran, name.
           while IFS=$'\t' read -r id steps name; do
             [[ -z "$id" ]] && continue
-            if gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message' \
-                | grep -q 'was not acquired by Runner'; then
+            # Capture first: with pipefail, `gh ... | grep -q` can report no match when grep exits
+            # early and gh dies of SIGPIPE.
+            messages="$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message')"
+            if [[ "$messages" == *"was not acquired by Runner"* ]]; then
               echo "never started: $name"
               unstarted=$((unstarted + 1))
             elif [[ "$steps" -gt 0 && "$name" != *" result" ]]; then
