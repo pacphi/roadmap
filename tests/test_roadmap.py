@@ -2601,6 +2601,40 @@ class ArchivedTicketTests(unittest.TestCase):
         report = roadmap.check_stale_tickets(self.rm)
         self.assertEqual(report["stale"], [])
 
+    def test_stream_process_output_emits_heartbeat_step_and_timeout_warnings(self) -> None:
+        import io
+        import roadmap_pkg.runner as runner_mod
+
+        script = (
+            "import sys, time; "
+            "print('exec npx vitest run tests/unit/sample.test.ts', flush=True); "
+            "time.sleep(0.95); "
+            "print('succeeded in 950ms', flush=True)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        buf = io.BytesIO()
+        captured: list[str] = []
+        rc = runner_mod._stream_process_output(
+            proc,
+            "codex",
+            buf,
+            stage_label="Builder: codex",
+            stage_timeout=1,
+            heartbeat_sec=0.35,
+            captured_lines=captured,
+        )
+        self.assertEqual(rc, 0)
+        text = buf.getvalue().decode("utf-8")
+        self.assertIn("⏳ Running step: npx vitest run tests/unit/sample.test.ts", text)
+        self.assertIn("⏳ Still working (Builder: codex ·", text)
+        self.assertIn("⚠️ Stage timeout warning: 80% elapsed", text)
+        # Duration banner should NOT duplicate agent output inside captured_lines tail
+        self.assertNotIn("⏳ Still working", "\n".join(captured))
+
 
 if __name__ == "__main__":
     unittest.main()

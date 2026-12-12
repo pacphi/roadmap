@@ -38,6 +38,7 @@ from .runner import (
     _detached_popen_kwargs,
     _format_stream_line,
     _pid_is_alive,
+    _stream_process_output,
     _terminate_pid,
     active_runs_info,
 )
@@ -2098,19 +2099,14 @@ def run_audit_task(
                     env=env,
                 )
                 assert proc.stdout is not None
-                delta_buf: list[str] = []
-                with proc.stdout:
-                    for raw_line in proc.stdout:
-                        decoded = raw_line.decode("utf-8", errors="replace")
-                        for formatted in _format_stream_line(actual_cli, decoded, delta_buf):
-                            lf.write((formatted + "\n").encode("utf-8"))
-                            lf.flush()
-                if delta_buf:
-                    rem = "".join(delta_buf).strip()
-                    if rem:
-                        lf.write((rem + "\n").encode("utf-8"))
-                        lf.flush()
-                rc = proc.wait()
+                hb_sec = float(cfg.get("heartbeat_sec", 30.0) or 30.0)
+                rc = _stream_process_output(
+                    proc,
+                    actual_cli,
+                    lf,
+                    stage_label=f"Audit Pass {pass_num}/{total_passes}: {actual_cli}",
+                    heartbeat_sec=hb_sec,
+                )
                 last_rc = rc
                 if rc != 0:
                     lf.write(f"\n=== Audit failed on pass {pass_num} (exit {rc}) ===\n".encode("utf-8"))

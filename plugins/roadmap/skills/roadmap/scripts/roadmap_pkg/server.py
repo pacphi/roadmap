@@ -697,7 +697,11 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                     running_here = bool(act)
                     key = (running_here, act.get("pid") if act else None)
                     if key != last_key:
-                        if not send_audit_sse("status", {"running": running_here, "active": act}):
+                        if not send_audit_sse("status", {
+                            "running": running_here,
+                            "active": act,
+                            "last_activity_at": int(lp.stat().st_mtime) if lp.exists() else None,
+                        }):
                             break
                         last_key = key
                     if lp.exists():
@@ -717,7 +721,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                             if len(batch) > 600:
                                 batch = [f"... ({len(batch) - 600} earlier lines omitted) ..."] + batch[-600:]
                             if batch:
-                                if not send_audit_sse("batch", {"lines": batch}):
+                                if not send_audit_sse("batch", {"lines": batch, "last_activity_at": int(lp.stat().st_mtime)}):
                                     return
                             idle_ticks = 0
                             continue
@@ -832,6 +836,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                             "running": running_here,
                             "active": act if running_here else None,
                             "mockups": find_ticket_mockups(repo_root, tid),
+                            "last_activity_at": int(lp.stat().st_mtime) if lp.exists() else None,
                         }):
                             break
                         last_status_key = status_key
@@ -853,7 +858,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                             if len(batch) > 600:
                                 batch = [f"... ({len(batch) - 600} earlier lines omitted) ..."] + batch[-600:]
                             if batch:
-                                if not send_sse("batch", {"lines": batch}):
+                                if not send_sse("batch", {"lines": batch, "last_activity_at": int(lp.stat().st_mtime)}):
                                     return
                             idle_ticks = 0
                             continue

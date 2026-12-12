@@ -779,12 +779,19 @@
   .lno { color: #4B607A; text-align: right; user-select: none; font-size: 10.5px; }
   .ltxt { white-space: pre-wrap; word-break: break-word; }
   .l-stage { color: #38BDF8; font-weight: 700; margin-top: 5px; padding-top: 5px; border-top: 1px dashed #1E2D42; }
+  .l-step  { color: #22D3EE; font-weight: 600; }
+  .l-pulse { color: #FBBF24; }
+  .l-warn  { color: #FB923C; font-weight: 600; background: rgba(251,146,60,0.09); }
   .l-tool  { color: #A78BFA; }
   .l-add   { color: #4ADE80; background: rgba(34,197,94,0.08); }
   .l-del   { color: #F87171; background: rgba(248,113,113,0.08); }
   .l-ok    { color: #34D399; font-weight: 600; }
   .l-err   { color: #F87171; font-weight: 600; }
   .l-dim   { color: #6E85A1; }
+  .fresh-pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-family: var(--mono); font-size: 10.5px; font-weight: 600; background: rgba(148,163,184,0.14); color: #94A3B8; border: 1px solid rgba(148,163,184,0.22); }
+  .fresh-pill.active { background: rgba(34,211,238,0.12); color: #22D3EE; border-color: rgba(34,211,238,0.3); }
+  .fresh-pill.warn { background: rgba(251,191,36,0.16); color: #FBBF24; border-color: rgba(251,191,36,0.35); }
+  .fresh-pill.stale { background: rgba(251,146,60,0.18); color: #FB923C; border-color: rgba(251,146,60,0.45); }
   .console-cursor { display: inline-block; width: 7px; height: 12px; background: #38BDF8; vertical-align: -2px; margin-left: 4px; animation: cBlink 1s steps(1) infinite; }
   @keyframes cBlink { 50% { opacity: 0; } }
   .console-foot { background: #0D1522; border-top: 1px solid #1E2D42; padding: 6px 11px; display: flex; justify-content: space-between; align-items: center; gap: 8px; font-family: var(--mono); font-size: 10.5px; color: #7C93B0; flex-wrap: wrap; }
@@ -1520,6 +1527,7 @@
             <div class="console-bar-left">
               <span class="live-pill idle" id="aud-live-pill">IDLE</span>
               <span style="font-family:var(--mono);color:#8BA3BD;" id="aud-elapsed">00:00</span>
+              <span class="fresh-pill" id="aud-fresh" hidden></span>
             </div>
             <div class="console-bar-right">
               <input class="c-search" id="aud-filter" type="search" placeholder="Filter output..." />
@@ -3497,6 +3505,9 @@ function stopConsoleStream() {
 
 function classifyLogLine(txt) {
   const t = txt.trim();
+  if (/^⚠️/.test(t) || (t.startsWith("===") && /(Paused:|Auto-Failover|Completion Guard|needs review|blocked)/i.test(t))) return "l-warn";
+  if (/^(⏳ Still working|✦ Auto-enrich|⏳ Auto-Chain)/i.test(t) || (t.startsWith("===") && /(Worktree:|Starting Audit Loop|Loop Pass)/i.test(t))) return "l-pulse";
+  if (/^(⏳ Running step:|⏱ Step finished)/i.test(t)) return "l-step";
   if (t.startsWith("===") && t.endsWith("===")) return "l-stage";
   if (t.startsWith("+") && !t.startsWith("+++")) return "l-add";
   if (t.startsWith("-") && !t.startsWith("---")) return "l-del";
@@ -3504,6 +3515,19 @@ function classifyLogLine(txt) {
   if (/^(✓|PASS|ok\b)|test result: ok|Finished\s+`/i.test(t)) return "l-ok";
   if (/^(▸|exec|edit|Reading|Writing|Running|Compiling)/i.test(t)) return "l-tool";
   return "";
+}
+
+function updateFreshnessPill(el, isLiveNow, lastMs) {
+  if (!el) return;
+  if (!isLiveNow || !lastMs || Number.isNaN(lastMs)) {
+    el.hidden = true;
+    return;
+  }
+  const ageSec = Math.max(0, Math.floor((Date.now() - lastMs) / 1000));
+  const txt = ageSec < 60 ? `${ageSec}s ago` : `${Math.floor(ageSec / 60)}m${String(ageSec % 60).padStart(2, "0")}s ago`;
+  el.textContent = `Last output: ${txt}`;
+  el.className = "fresh-pill " + (ageSec >= 180 ? "stale" : (ageSec >= 30 ? "warn" : "active"));
+  el.hidden = false;
 }
 
 function renderConcisePlanHtml(mdText, ticketId) {
@@ -3643,6 +3667,7 @@ function openModal(id, preferredTab) {
     const footRight = bodyEl.querySelector("#c-foot-right");
     const pill = bodyEl.querySelector("#c-live-pill");
     const elapsedEl = bodyEl.querySelector("#c-elapsed");
+    const freshEl = bodyEl.querySelector("#c-fresh");
     const filterEl = bodyEl.querySelector("#c-filter");
     const autoBtn = bodyEl.querySelector("#c-autoscroll");
     const pauseBtn = bodyEl.querySelector("#c-pause");
@@ -3774,6 +3799,7 @@ function openModal(id, preferredTab) {
     let streamPaused = false;
     let autoScroll = true;
     let startedAtMs = activeRunHere && activeRunHere.started_at ? Date.parse(activeRunHere.started_at) : Date.now();
+    let lastActivityMs = isLive ? Date.now() : 0;
     let drawScheduled = false;
 
     function scheduleDraw() {
@@ -3882,6 +3908,7 @@ function openModal(id, preferredTab) {
     }
 
     function updateElapsed() {
+      updateFreshnessPill(freshEl, isLive, lastActivityMs);
       if (!isLive || Number.isNaN(startedAtMs)) return;
       const secs = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
       const mm = String(Math.floor(secs / 60)).padStart(2, "0");
@@ -3907,6 +3934,8 @@ function openModal(id, preferredTab) {
         const d = JSON.parse(ev.data);
         isLive = Boolean(d.running);
         if (d.active && d.active.started_at) startedAtMs = Date.parse(d.active.started_at);
+        if (d.last_activity_at) lastActivityMs = Math.max(lastActivityMs || 0, Number(d.last_activity_at) * 1000);
+        updateFreshnessPill(freshEl, isLive, lastActivityMs);
         renderStepper(d.active || null);
         syncHitlState(d.mockups);
         if (isLive && !streamPaused) {
@@ -3924,12 +3953,17 @@ function openModal(id, preferredTab) {
       if (streamPaused) return;
       try {
         const d = JSON.parse(ev.data);
-        if (d && Array.isArray(d.lines)) pushLines(d.lines);
+        if (d && Array.isArray(d.lines)) {
+          lastActivityMs = d.last_activity_at ? Number(d.last_activity_at) * 1000 : Date.now();
+          updateFreshnessPill(freshEl, isLive, lastActivityMs);
+          pushLines(d.lines);
+        }
       } catch (_) {}
     });
 
     es.addEventListener("done", () => {
       isLive = false;
+      updateFreshnessPill(freshEl, false, 0);
       pill.className = "live-pill idle";
       pill.textContent = lines.length ? "✓ STREAM COMPLETE" : "NO LOG YET";
       syncHitlState();
@@ -4067,6 +4101,7 @@ function openModal(id, preferredTab) {
             <div class="console-bar-left">
               <span class="live-pill ${isRunningHere ? "" : "idle"}" id="c-live-pill">${isRunningHere ? '<span class="pulse-dot"></span>SSE STREAMING' : "CONNECTING..."}</span>
               <span style="font-family:var(--mono);color:#8BA3BD;" id="c-elapsed">00:00</span>
+              <span class="fresh-pill" id="c-fresh" hidden></span>
             </div>
             <div class="console-bar-right">
               <input class="c-search" id="c-filter" type="search" placeholder="Filter output..." />
@@ -5604,13 +5639,21 @@ function connectAuditStream() {
   const runBtn = document.getElementById("aud-run-btn");
   const cancelBtn = document.getElementById("aud-cancel-btn");
   const elapsedEl = document.getElementById("aud-elapsed");
+  const freshEl = document.getElementById("aud-fresh");
   const startMs = Date.now();
+  let audLiveNow = false;
+  let audLastActMs = 0;
+  updateFreshnessPill(freshEl, false, 0);
   const es = new EventSource("/api/audit/stream");
   auditEs = es;
   es.addEventListener("status", (ev) => {
     try {
       const d = JSON.parse(ev.data);
       const live = Boolean(d && d.running);
+      audLiveNow = live;
+      if (d && d.last_activity_at) audLastActMs = Math.max(audLastActMs || 0, Number(d.last_activity_at) * 1000);
+      else if (live && !audLastActMs) audLastActMs = Date.now();
+      updateFreshnessPill(freshEl, live, audLastActMs);
       syncAuditDeleteButtons(live);
       if (live) {
         const act = d && d.active ? d.active : {};
@@ -5631,6 +5674,7 @@ function connectAuditStream() {
           auditTimer = setInterval(() => {
             const s = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
             elapsedEl.textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+            updateFreshnessPill(freshEl, audLiveNow, audLastActMs);
           }, 1000);
         }
       } else {
@@ -5646,6 +5690,8 @@ function connectAuditStream() {
     try {
       const d = JSON.parse(ev.data);
       if (d && Array.isArray(d.lines)) {
+        audLastActMs = d.last_activity_at ? Number(d.last_activity_at) * 1000 : Date.now();
+        updateFreshnessPill(freshEl, audLiveNow, audLastActMs);
         for (const raw of d.lines) {
           const txt = String(raw);
           if (/===\s*(?:Loop\s+)?Pass\s+\d+\/\d+/i.test(txt)) auditPhase = 0;
@@ -5663,6 +5709,8 @@ function connectAuditStream() {
     } catch (_) {}
   });
   es.addEventListener("done", () => {
+    audLiveNow = false;
+    updateFreshnessPill(freshEl, false, 0);
     stopAuditStream();
     if (auditPhase >= 0) auditPhase = auditRunMode !== "readonly" ? 5 : 4;
     pill.className = "live-pill idle";
