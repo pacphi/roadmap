@@ -26,12 +26,19 @@ from . import ROADMAP_SCRIPT, SCRIPTS_DIR, resolve_override
 from .audit import (
     _audit_renderer_path,
     active_audit_info,
+    apply_ticket_enrichments,
     audit_log_path_for,
     cancel_active_audit,
+    check_stale_tickets,
+    check_stale_tickets_llm,
     delete_all_audit_reports,
     delete_audit_report,
+    draft_ticket_enrichments,
+    find_thin_tickets,
+    get_audit_branch_status,
     import_audit_findings_to_roadmap,
     latest_audit_md_path,
+    merge_and_push_audit_branch,
     parse_latest_audit,
     resequence_backlog_dependencies,
     resequence_backlog_llm,
@@ -65,19 +72,25 @@ from .parser import (
     _extract_completed_block,
     _extract_completed_sha,
     _extract_story,
+    _extract_structured_sections,
     analyze_dependencies,
     parse_roadmap,
     set_item_status,
 )
 from .runner import (
+    CHAIN_DELAY_SECONDS,
     _detached_popen_kwargs,
     _server_alive,
     active_run_info,
     active_runs_info,
     add_ticket_comment,
     cancel_active_run,
+    cancel_pending_chain,
+    check_due_pending_chain,
     ensure_auto_started,
     find_ticket_mockups,
+    last_stopped_stage,
+    load_pending_chain,
     load_run_statuses,
     load_ticket_comments,
     plan_path_for,
@@ -85,6 +98,7 @@ from .runner import (
     resume_ticket,
     server_state_path,
     spawn_agent_for_ticket,
+    start_next_in_chain,
 )
 from .storage import (
     _is_safe_contained_path,
@@ -159,6 +173,7 @@ def build_board_state(
     project_name: str,
     roadmap_path: Path,
     api_token: str | None = None,
+    startup_stale: dict | None = None,
 ) -> tuple[list[dict], dict, str]:
     hist = load_history(roadmap_path)
     run_statuses = load_run_statuses(roadmap_path)
@@ -171,7 +186,28 @@ def build_board_state(
         row["epic"] = epic_id
         row["epicLabel"] = epic_label
         row["details"] = overview_details
-        row["story"] = _extract_story(overview_details)
+        structured = _extract_structured_sections(it.title, overview_details)
+        row["display_title"] = structured["display_title"]
+        row["story"] = structured["story"] if structured["is_user_story"] else _extract_story(overview_details)
+        row["is_user_story"] = structured["is_user_story"]
+        row["technical_context"] = structured["technical_context"]
+        row["repro"] = structured["repro"]
+        row["files"] = structured["files"]
+        row["verify"] = structured["verify"]
+        row["guardrails"] = structured["guardrails"]
+        row["criteria"] = structured["criteria"]
+        miss_fields = []
+        if it.status not in ("done", "archived"):
+            if not structured["is_user_story"]:
+                miss_fields.append("Story")
+            if not structured["technical_context"]:
+                miss_fields.append("Technical Context")
+            if not structured["files"]:
+                miss_fields.append("Files")
+            if not structured["verify"]:
+                miss_fields.append("Verify")
+        row["missing_fields"] = miss_fields
+        row["needs_enrichment"] = bool(it.status not in ("done", "archived") and ("Story" in miss_fields or len(miss_fields) >= 2))
         row["completed_summary"] = comp_sum
         row["completed_details"] = comp_bullets
         row["blocked_reason"] = blk_reason
@@ -204,10 +240,15 @@ def build_board_state(
         "updated_at": now_str,
         "roadmap_path": str(roadmap_path.resolve()),
         "auto_start": bool(cfg.get("auto_start", False)),
+        "auto_start_chain": bool(cfg.get("auto_start_chain", False)),
+        "pending_chain": load_pending_chain(roadmap_path),
         "worktrees": bool(cfg.get("worktrees", True)),
         "plan_approval": bool(cfg.get("plan_approval", False)),
         "mockup_first": bool(cfg.get("mockup_first", True)),
         "auto_push": bool(cfg.get("auto_push", False)),
+        "auto_failover": bool(cfg.get("auto_failover", False)),
+        "check_stale_on_startup": bool(cfg.get("check_stale_on_startup", False)),
+        "startup_stale": startup_stale,
         "max_parallel": clamp_max_parallel(cfg.get("max_parallel", 1)),
         "active_run": run_info,
         "active_runs": active_runs,
@@ -225,8 +266,14 @@ def build_board_state(
         {
             "items": enriched,
             "auto_start": meta["auto_start"],
+            "auto_start_chain": meta["auto_start_chain"],
+            "pending_chain": meta["pending_chain"],
             "worktrees": meta["worktrees"],
             "plan_approval": meta["plan_approval"],
+            "auto_failover": meta["auto_failover"],
+            "check_stale_on_startup": meta["check_stale_on_startup"],
+            "startup_stale_count": int((startup_stale or {}).get("stale_count", 0)),
+            "startup_stale_checked_at": (startup_stale or {}).get("checked_at"),
             "active_run": meta["active_run"],
             "roles": meta["roles"],
             "installed_clis": meta["installed_clis"],
@@ -245,8 +292,15 @@ def render_board_html(
     project_name: str,
     roadmap_path: Path,
     api_token: str | None = None,
+    startup_stale: dict | None = None,
 ) -> str:
-    enriched, meta, now_str = build_board_state(items, project_name, roadmap_path, api_token=api_token)
+    enriched, meta, now_str = build_board_state(
+        items,
+        project_name,
+        roadmap_path,
+        api_token=api_token,
+        startup_stale=startup_stale,
+    )
     items_json = _safe_json_for_html(enriched)
     meta_json = _safe_json_for_html(meta)
 
@@ -383,19 +437,43 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
     restart_requested = threading.Event()
 
     last_written_fp: list[str | None] = [None]
+    startup_stale_ref: list[dict | None] = [None]
+    if load_config(roadmap_path).get("check_stale_on_startup", False):
+        try:
+            startup_stale_ref[0] = check_stale_tickets(roadmap_path)
+        except Exception:
+            startup_stale_ref[0] = None
 
     def regenerate(*, include_token: bool = False, force_write: bool = False) -> str:
         items = parse_roadmap(roadmap_path)
-        enriched, meta, now_str = build_board_state(items, repo_root.name, roadmap_path, api_token=None)
+        enriched, meta, now_str = build_board_state(
+            items,
+            repo_root.name,
+            roadmap_path,
+            api_token=None,
+            startup_stale=startup_stale_ref[0],
+        )
         fp = meta.get("fingerprint")
         if force_write or fp != last_written_fp[0] or not board_path.exists():
-            static_html = render_board_html(items, repo_root.name, roadmap_path, api_token=None)
+            static_html = render_board_html(
+                items,
+                repo_root.name,
+                roadmap_path,
+                api_token=None,
+                startup_stale=startup_stale_ref[0],
+            )
             write_board_atomic(board_path, static_html)
             last_written_fp[0] = fp
             if not include_token:
                 return static_html
         if include_token:
-            return render_board_html(items, repo_root.name, roadmap_path, api_token=session_token)
+            return render_board_html(
+                items,
+                repo_root.name,
+                roadmap_path,
+                api_token=session_token,
+                startup_stale=startup_stale_ref[0],
+            )
         return board_path.read_text(encoding="utf-8")
 
     auto_start_lock = threading.Lock()
@@ -404,9 +482,28 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
         if not auto_start_lock.acquire(blocking=False):
             return
         try:
-            ensure_auto_started(roadmap_path)
+            try:
+                ensure_auto_started(roadmap_path)
+            except Exception as exc:
+                sys.stderr.write(f"[roadmap] auto-start error: {exc}\n")
+            try:
+                started_chain, _ = check_due_pending_chain(roadmap_path)
+                if started_chain:
+                    regenerate()
+            except Exception as exc:
+                sys.stderr.write(f"[roadmap] auto-chain error: {exc}\n")
         finally:
             auto_start_lock.release()
+
+    def _chain_watchdog() -> None:
+        while not stop_event.wait(1.0):
+            try:
+                if load_pending_chain(roadmap_path):
+                    maybe_auto_start()
+            except Exception:
+                pass
+
+    threading.Thread(target=_chain_watchdog, daemon=True).start()
 
     maybe_auto_start()
     regenerate(force_write=True)
@@ -505,7 +602,13 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
             elif path == "/api/state":
                 maybe_auto_start()
                 items = parse_roadmap(roadmap_path)
-                enriched, meta, _ = build_board_state(items, repo_root.name, roadmap_path, api_token=None)
+                enriched, meta, _ = build_board_state(
+                    items,
+                    repo_root.name,
+                    roadmap_path,
+                    api_token=None,
+                    startup_stale=startup_stale_ref[0],
+                )
                 meta.pop("api_token", None)
                 self._send_json(200, {"items": enriched, "meta": meta, "fingerprint": meta.get("fingerprint")})
             elif path == "/api/models":
@@ -517,6 +620,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                 rel_file = (qs.get("file") or [""])[0].strip() or None
                 latest = parse_latest_audit(roadmap_path, rel_file=rel_file)
                 latest["active"] = active_audit_info(roadmap_path)
+                latest["audit_branch"] = get_audit_branch_status(roadmap_path)
                 self._send_json(200, latest)
             elif path == "/api/audit/html":
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -593,7 +697,11 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                     running_here = bool(act)
                     key = (running_here, act.get("pid") if act else None)
                     if key != last_key:
-                        if not send_audit_sse("status", {"running": running_here, "active": act}):
+                        if not send_audit_sse("status", {
+                            "running": running_here,
+                            "active": act,
+                            "last_activity_at": int(lp.stat().st_mtime) if lp.exists() else None,
+                        }):
                             break
                         last_key = key
                     if lp.exists():
@@ -613,7 +721,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                             if len(batch) > 600:
                                 batch = [f"... ({len(batch) - 600} earlier lines omitted) ..."] + batch[-600:]
                             if batch:
-                                if not send_audit_sse("batch", {"lines": batch}):
+                                if not send_audit_sse("batch", {"lines": batch, "last_activity_at": int(lp.stat().st_mtime)}):
                                     return
                             idle_ticks = 0
                             continue
@@ -728,6 +836,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                             "running": running_here,
                             "active": act if running_here else None,
                             "mockups": find_ticket_mockups(repo_root, tid),
+                            "last_activity_at": int(lp.stat().st_mtime) if lp.exists() else None,
                         }):
                             break
                         last_status_key = status_key
@@ -749,7 +858,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                             if len(batch) > 600:
                                 batch = [f"... ({len(batch) - 600} earlier lines omitted) ..."] + batch[-600:]
                             if batch:
-                                if not send_sse("batch", {"lines": batch}):
+                                if not send_sse("batch", {"lines": batch, "last_activity_at": int(lp.stat().st_mtime)}):
                                     return
                             idle_ticks = 0
                             continue
@@ -875,6 +984,14 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                     updates["mockup_first"] = bool(incoming.get("mockup_first"))
                 if "auto_push" in incoming:
                     updates["auto_push"] = bool(incoming.get("auto_push"))
+                if "auto_failover" in incoming:
+                    updates["auto_failover"] = bool(incoming.get("auto_failover"))
+                if "check_stale_on_startup" in incoming:
+                    updates["check_stale_on_startup"] = bool(incoming.get("check_stale_on_startup"))
+                if "auto_start_chain" in incoming:
+                    updates["auto_start_chain"] = bool(incoming.get("auto_start_chain"))
+                    if not updates["auto_start_chain"]:
+                        cancel_pending_chain(roadmap_path)
                 if "max_parallel" in incoming:
                     updates["max_parallel"] = clamp_max_parallel(incoming.get("max_parallel"))
                 if isinstance(incoming.get("audit"), dict):
@@ -904,6 +1021,9 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                     "plan_approval": bool(saved.get("plan_approval", False)),
                     "mockup_first": bool(saved.get("mockup_first", True)),
                     "auto_push": bool(saved.get("auto_push", False)),
+                    "auto_failover": bool(saved.get("auto_failover", False)),
+                    "check_stale_on_startup": bool(saved.get("check_stale_on_startup", False)),
+                    "auto_start_chain": bool(saved.get("auto_start_chain", False)),
                     "installed_clis": installed,
                 })
             elif path == "/api/resequence":
@@ -917,6 +1037,119 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                 )
                 regenerate()
                 self._send_json(200 if res.get("ok") else 400, res)
+            elif path == "/api/check-stale":
+                incoming, _ = self._read_json_body(4096, allow_empty=True)
+                incoming = incoming or {}
+                mode = str(incoming.get("mode", "deterministic")).strip().lower()
+                res = (
+                    check_stale_tickets_llm(roadmap_path)
+                    if mode == "llm"
+                    else check_stale_tickets(roadmap_path)
+                )
+                startup_stale_ref[0] = res
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif path == "/api/check-stale/apply":
+                incoming, ok = self._read_json_body(32768)
+                if not ok or not isinstance(incoming, dict) or not isinstance(incoming.get("tickets"), list):
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON body; expected {\"tickets\": [...]}"})
+                    return
+                action = str(incoming.get("action", "done")).strip().lower()
+                if action not in ("done", "archive"):
+                    action = "done"
+                marked: list[str] = []
+                errors: list[dict] = []
+                with roadmap_lock(roadmap_path):
+                    items_now = parse_roadmap(roadmap_path)
+                    by_id = {i.id.upper(): i for i in items_now}
+                    for raw_t in incoming["tickets"]:
+                        if isinstance(raw_t, str):
+                            tid = raw_t.strip()
+                            sha = None
+                            summary = "Marked done via stale check."
+                        elif isinstance(raw_t, dict):
+                            tid = str(raw_t.get("id", "")).strip()
+                            sha_raw = str(raw_t.get("sha") or "").strip()
+                            sha = sha_raw if re.fullmatch(r"[0-9a-fA-F]{6,40}", sha_raw) else None
+                            summary = str(raw_t.get("summary") or "").strip() or "Marked done via stale check."
+                        else:
+                            continue
+                        if not tid:
+                            continue
+                        match_it = by_id.get(tid.upper())
+                        if not match_it:
+                            errors.append({"id": tid, "error": f"Ticket '{tid}' not found"})
+                            continue
+                        if action == "archive":
+                            if match_it.status == "archived":
+                                continue
+                            try:
+                                updated = set_item_status(roadmap_path, match_it.id, "archived", None)
+                            except RuntimeError as exc:
+                                errors.append({"id": match_it.id, "error": str(exc)})
+                                continue
+                            if updated:
+                                marked.append(match_it.id)
+                            continue
+                        if match_it.status == "done":
+                            continue
+                        branch_name = worktree_branch_for(match_it.id)
+                        had_branch = is_git_repo(repo_root) and (
+                            worktree_path_for(repo_root, match_it.id).exists()
+                            or subprocess.run(
+                                ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+                                check=False,
+                            ).returncode == 0
+                        )
+                        if had_branch:
+                            merged_ok, merge_err = merge_and_cleanup_worktree(repo_root, match_it.id, auto_commit=True)
+                            if not merged_ok:
+                                errors.append({"id": match_it.id, "error": merge_err})
+                                continue
+                        resolved_sha = sha or (git_short_head(repo_root) if is_git_repo(repo_root) else None)
+                        try:
+                            updated = set_item_status(
+                                roadmap_path,
+                                match_it.id,
+                                "done",
+                                resolved_sha,
+                                summary,
+                            )
+                        except RuntimeError as exc:
+                            errors.append({"id": match_it.id, "error": str(exc)})
+                            continue
+                        if updated:
+                            marked.append(match_it.id)
+                if marked and startup_stale_ref[0] and isinstance(startup_stale_ref[0].get("stale"), list):
+                    done_set = {m.upper() for m in marked}
+                    rem = [s for s in startup_stale_ref[0]["stale"] if str(s.get("id", "")).upper() not in done_set]
+                    startup_stale_ref[0] = dict(startup_stale_ref[0], stale=rem, stale_count=len(rem))
+                if marked:
+                    regenerate()
+                self._send_json(200, {"ok": True, "marked": marked, "count": len(marked), "errors": errors})
+            elif path == "/api/enrich/scan":
+                self._read_json_body(2048, allow_empty=True)
+                self._send_json(200, find_thin_tickets(roadmap_path))
+            elif path == "/api/enrich/draft":
+                incoming, ok = self._read_json_body(16384, allow_empty=True)
+                incoming = incoming or {}
+                raw_ids = incoming.get("ids")
+                ids = [str(x).strip() for x in raw_ids if str(x).strip()] if isinstance(raw_ids, list) else None
+                res = draft_ticket_enrichments(roadmap_path, ids)
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif path == "/api/enrich/apply":
+                incoming, ok = self._read_json_body(131072)
+                if not ok or not isinstance(incoming, dict) or not isinstance(incoming.get("drafts"), list):
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON body; expected {\"drafts\": [...]}"})
+                    return
+                res = apply_ticket_enrichments(roadmap_path, incoming["drafts"])
+                if res.get("applied"):
+                    regenerate()
+                self._send_json(200 if res.get("ok") else 400, res)
+            elif path == "/api/chain/cancel":
+                self._read_json_body(1024, allow_empty=True)
+                cancelled = cancel_pending_chain(roadmap_path)
+                regenerate()
+                self._send_json(200, {"ok": True, "cancelled": cancelled})
             elif path == "/api/audit/run":
                 incoming, _ = self._read_json_body(4096, allow_empty=True)
                 incoming = incoming or {}
@@ -929,11 +1162,30 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                     scope=scope,
                     depth=str(incoming.get("depth", "")).strip().lower() or None,
                     focus=str(incoming.get("focus", "")).strip(),
+                    mode=str(incoming.get("mode", "readonly")).strip().lower() or "readonly",
+                    max_passes=incoming.get("max_passes"),
+                    auto_merge_push=bool(incoming.get("auto_merge_push", False)),
                 )
                 if not run_info:
                     self._send_json(400, {"ok": False, "error": "No supported coding CLI available for audit."})
                     return
                 self._send_json(200, {"ok": True, "active": run_info})
+            elif path == "/api/audit/merge-push":
+                if active_audit_info(roadmap_path):
+                    self._send_json(409, {"ok": False, "error": "Cannot merge while an audit run is active."})
+                    return
+                incoming, _ = self._read_json_body(2048, allow_empty=True)
+                incoming = incoming or {}
+                res = merge_and_push_audit_branch(
+                    roadmap_path,
+                    branch=str(incoming.get("branch", "")).strip() or None,
+                    push=bool(incoming.get("push", True)),
+                )
+                latest = parse_latest_audit(roadmap_path)
+                latest["active"] = active_audit_info(roadmap_path)
+                latest["audit_branch"] = get_audit_branch_status(roadmap_path)
+                res["latest"] = latest
+                self._send_json(200 if res.get("ok") else 400, res)
             elif path == "/api/audit/cancel":
                 ok, msg = cancel_active_audit(roadmap_path)
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
@@ -949,6 +1201,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                     del_ok, msg, deleted = delete_audit_report(roadmap_path, rel_file)
                 latest = parse_latest_audit(roadmap_path)
                 latest["active"] = active_audit_info(roadmap_path)
+                latest["audit_branch"] = get_audit_branch_status(roadmap_path)
                 self._send_json(
                     200 if del_ok else 400,
                     {"ok": del_ok, "message": msg, "error": "" if del_ok else msg, "deleted": deleted, "count": len(deleted), "latest": latest},
@@ -1007,7 +1260,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                     self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
                     return
                 new_status = str(incoming.get("status", "")).strip().lower()
-                if new_status not in ("todo", "in_progress", "blocked", "done"):
+                if new_status not in ("todo", "in_progress", "blocked", "parked", "done", "archived"):
                     self._send_json(400, {"ok": False, "error": "Invalid status"})
                     return
                 summary = str(incoming.get("summary", "")).strip() or None
@@ -1065,20 +1318,24 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                 except Exception:
                     pass
                 push_msg = ""
-                if new_status == "done" and load_config(roadmap_path).get("auto_push"):
-                    push_ok, push_msg = auto_commit_and_push_roadmap(roadmap_path, match_it.id)
-                    if push_msg:
-                        try:
-                            add_ticket_comment(
-                                roadmap_path,
-                                match_it.id,
-                                push_msg if push_ok else f"Warning: {push_msg}",
-                                author="System",
-                                role="system",
-                                kind="activity",
-                            )
-                        except Exception:
-                            pass
+                if new_status == "done":
+                    cfg_done = load_config(roadmap_path)
+                    if cfg_done.get("auto_push"):
+                        push_ok, push_msg = auto_commit_and_push_roadmap(roadmap_path, match_it.id)
+                        if push_msg:
+                            try:
+                                add_ticket_comment(
+                                    roadmap_path,
+                                    match_it.id,
+                                    push_msg if push_ok else f"Warning: {push_msg}",
+                                    author="System",
+                                    role="system",
+                                    kind="activity",
+                                )
+                            except Exception:
+                                pass
+                    if cfg_done.get("auto_start_chain") and not cfg_done.get("auto_start"):
+                        start_next_in_chain(roadmap_path, match_it.id, delay_seconds=CHAIN_DELAY_SECONDS)
                 regenerate()
                 self._send_json(200, {"ok": True, "id": match_it.id, "status": new_status, "merged_branch": merged_branch, "push_message": push_msg})
             elif path.startswith("/api/ticket/") and path.endswith("/start"):
@@ -1090,8 +1347,37 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                 if not item:
                     self._send_json(404, {"ok": False, "error": f"Ticket '{tid}' not found"})
                     return
+                cancel_pending_chain(roadmap_path)
+                if item.waiting_on:
+                    by_id = {i.id.upper(): i for i in items}
+                    cur = item
+                    seen: set[str] = {cur.id.upper()}
+                    while cur.waiting_on:
+                        nxt_id = cur.waiting_on[0].upper()
+                        if nxt_id in seen or nxt_id not in by_id:
+                            break
+                        seen.add(nxt_id)
+                        cur = by_id[nxt_id]
+                    first_prereq = cur.id if cur.id.upper() != item.id.upper() else item.waiting_on[0]
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "error": f"Cannot start {item.id} out of order: waiting on {', '.join(item.waiting_on)}. Complete {first_prereq} first.",
+                            "waiting_on": list(item.waiting_on),
+                            "next_prerequisite": first_prereq,
+                        },
+                    )
+                    return
                 was_blocked = item.status == "blocked"
-                skip_planner = was_blocked or bool(incoming.get("skip_planner", False))
+                fresh = bool(incoming.get("fresh", False))
+                req_stage = str(incoming.get("start_stage", "")).strip().lower()
+                if req_stage not in ("planner", "builder", "tester"):
+                    req_stage = ""
+                start_stage: str | None = req_stage or None
+                if not fresh and not start_stage and item.status in ("in_progress", "blocked"):
+                    start_stage = last_stopped_stage(roadmap_path, item.id)
+                skip_planner = (not fresh and was_blocked and not start_stage) or bool(incoming.get("skip_planner", False))
                 if item.status != "in_progress":
                     set_item_status(roadmap_path, item.id, "in_progress", None, None)
                 if was_blocked:
@@ -1110,17 +1396,49 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                                 role="system",
                                 kind="comment",
                             )
+                        resume_note = (
+                            f"Resumed from Blocked → In Progress (resuming from {start_stage.title()})"
+                            if start_stage
+                            else "Resumed from Blocked → In Progress (skipping Planner)"
+                        )
                         add_ticket_comment(
                             roadmap_path,
                             item.id,
-                            "Resumed from Blocked → In Progress (skipping Planner)",
+                            resume_note,
                             author="System",
                             role="system",
                             kind="activity",
                         )
                     except Exception:
                         pass
-                run_info = resolve_override("spawn_agent_for_ticket", spawn_agent_for_ticket)(roadmap_path, item, append_log=was_blocked, skip_planner=skip_planner)
+                elif start_stage:
+                    try:
+                        add_ticket_comment(
+                            roadmap_path,
+                            item.id,
+                            f"Resuming from {start_stage.title()} (last stopped stage)",
+                            author="System",
+                            role="system",
+                            kind="activity",
+                        )
+                    except Exception:
+                        pass
+                _spawn_fn = resolve_override("spawn_agent_for_ticket", spawn_agent_for_ticket)
+                if start_stage:
+                    run_info = _spawn_fn(
+                        roadmap_path,
+                        item,
+                        append_log=True,
+                        skip_planner=skip_planner,
+                        start_stage=start_stage,
+                    )
+                else:
+                    run_info = _spawn_fn(
+                        roadmap_path,
+                        item,
+                        append_log=was_blocked,
+                        skip_planner=skip_planner,
+                    )
                 regenerate()
                 self._send_json(200, {
                     "ok": True,
@@ -1129,6 +1447,7 @@ def serve_board(roadmap_path: Path, port: int, should_open: bool) -> int:
                     "stage": run_info.get("stage") if run_info else None,
                     "agent": run_info.get("agent") if run_info else None,
                     "skipped_planner": skip_planner,
+                    "resumed_from": start_stage,
                 })
             elif path == "/api/cancel":
                 incoming, _ = self._read_json_body(1024, allow_empty=True)

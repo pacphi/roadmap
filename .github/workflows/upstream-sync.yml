@@ -1,0 +1,49 @@
+name: Upstream sync
+
+# This repository is a fork of dgdev25/roadmap. Each week, if upstream has commits that main lacks,
+# open or refresh a pull request that merges them in. See .github/scripts/upstream-sync.sh and
+# docs/development.md#syncing-with-upstream. It does nothing when run in the upstream repository.
+#
+# Pull requests and pushes made with the built-in token start no workflows, so the script starts
+# CI and Agent CLI lifecycle on the sync branch itself. With an UPSTREAM_SYNC_TOKEN secret (needed
+# when upstream changes .github/workflows), the push starts them as usual instead.
+#
+# The repository must allow it: Settings > Actions > General > "Allow GitHub Actions to create and
+# approve pull requests".
+
+on:
+  schedule:
+    - cron: "43 4 * * 1" # Mondays 04:43 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: dgdev25/roadmap
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    name: Open a sync pull request
+    if: github.repository != 'dgdev25/roadmap'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+      - name: Merge upstream into a sync branch and open or refresh the pull request
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          BASE_BRANCH: main
+          DISPATCH_CI: ${{ secrets.UPSTREAM_SYNC_TOKEN == '' }}
+        run: bash .github/scripts/upstream-sync.sh

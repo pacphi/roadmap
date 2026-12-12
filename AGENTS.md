@@ -7,6 +7,7 @@ Instructions for coding agents (Claude Code, Codex, Gemini CLI, and others) work
 - A Claude Code **plugin marketplace**: `.claude-plugin/marketplace.json` → `plugins/roadmap/`.
 - It publishes one plugin, `roadmap`, whose skill is in `plugins/roadmap/skills/roadmap/`. That skill turns a repo's `ROADMAP.md` into a local Kanban board and an agent pipeline.
 - The same skill directory is copied into Codex, AGY and Grok by `install.sh` and `install.ps1`.
+- It is a fork of [dgdev25/roadmap](https://github.com/dgdev25/roadmap) and keeps upstream's code as is. A weekly workflow opens a sync PR; land it with a merge commit, never a squash. See [docs/development.md](docs/development.md#syncing-with-upstream).
 
 ## Layout
 

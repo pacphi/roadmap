@@ -21,17 +21,32 @@ from .cli_models import (
     effective_models,
     effective_roles,
 )
-from .parser import RoadmapItem, analyze_dependencies, derive_project_prefix, parse_roadmap
+from .git_ops import is_git_repo, worktree_branch_for, worktree_path_for
+from .parser import (
+    CHECKBOX_RE,
+    RoadmapItem,
+    _clean_display_title,
+    _extract_blocked_block,
+    _extract_completed_block,
+    _extract_structured_sections,
+    _split_file_loc_list,
+    analyze_dependencies,
+    derive_project_prefix,
+    parse_roadmap,
+)
 from .runner import (
     _detached_popen_kwargs,
     _format_stream_line,
     _pid_is_alive,
+    _stream_process_output,
     _terminate_pid,
+    active_runs_info,
 )
 from .storage import (
     _ensure_safe_target,
     _is_safe_contained_path,
     load_config,
+    record_completion_time,
     roadmap_lock,
     runs_dir_for,
     write_text_atomic,
@@ -71,11 +86,68 @@ def _audit_renderer_path() -> Path:
     return SKILL_ROOT / "audit" / "scripts" / "render_audit_html.py"
 
 
+def _normalize_audit_mode(mode: str | None) -> str:
+    m = str(mode or "readonly").strip().lower()
+    return m if m in ("readonly", "bug-loop", "loop") else "readonly"
+
+
+def _clamp_audit_max_passes(val: object, mode: str) -> int:
+    if mode == "readonly":
+        return 1
+    default = 10 if mode == "bug-loop" else 3
+    try:
+        n = int(val) if val is not None and str(val).strip() != "" else default
+    except (TypeError, ValueError):
+        n = default
+    return max(1, min(20, n))
+
+
+def _ensure_audit_loop_branch(repo_root: Path) -> str | None:
+    if not is_git_repo(repo_root):
+        return None
+    today = datetime.date.today().isoformat()
+    base = f"audit/run-{today}"
+    candidate = base
+    suffix = 2
+    while subprocess.run(
+        ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{candidate}"],
+        check=False,
+    ).returncode == 0:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "checkout", "-b", candidate],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return candidate if res.returncode == 0 else None
+
+
+def _audit_finding_signature(findings: list[dict], *, only_open: bool = False) -> tuple[tuple[str, str, str], ...]:
+    rows = []
+    for f in findings:
+        if only_open and f.get("done"):
+            continue
+        rows.append((
+            str(f.get("category") or "").strip().lower(),
+            str(f.get("location") or "").strip().lower(),
+            re.sub(r"\s+", " ", str(f.get("title") or "").strip().lower()),
+        ))
+    rows.sort()
+    return tuple(rows)
+
+
 def build_audit_prompt(
     roadmap_path: Path,
     scope: list[str],
     depth: str,
     focus: str = "",
+    *,
+    mode: str = "readonly",
+    pass_num: int = 1,
+    max_passes: int = 1,
+    audit_branch: str | None = None,
 ) -> str:
     repo_root = roadmap_path.resolve().parent
     wf_path = _audit_workflow_path()
@@ -88,30 +160,56 @@ def build_audit_prompt(
         target_file = out_dir / f"audit-{today}-{suffix}.md"
         suffix += 1
     rel_target = target_file.relative_to(repo_root)
+    norm_mode = _normalize_audit_mode(mode)
     scope_csv = ", ".join(scope) if scope else "bugs, refactor"
     focus_line = focus.strip() or "full audit"
-    return (
-        f"You are running a standalone READ-ONLY codebase audit on: {repo_root}\n"
-        f"Scope: {scope_csv}\n"
-        f"Depth: {depth}\n"
-        f"Focus: {focus_line}\n"
-        f"Output file: {rel_target} (absolute: {target_file})\n\n"
-        "STRICT RULES:\n"
-        "- Do NOT edit any production source files, do NOT run git commit or git push.\n"
-        "- Write ONLY the audit markdown file at the Output file path above using the exact checklist format below.\n"
-        "- Print clear phase progress lines (=== Phase 0: Security ===, === Phase 1: Reconnaissance ===, === Phase 2: Synthesis ===, === Phase 3: Report ===) as you work.\n"
-        "- Do NOT ask interactive questions; complete autonomously and exit 0.\n\n"
-        + wf_text
-    )
+
+    if norm_mode == "readonly":
+        header = (
+            f"You are running a standalone READ-ONLY codebase audit on: {repo_root}\n"
+            f"Mode: readonly\n"
+            f"Scope: {scope_csv}\n"
+            f"Depth: {depth}\n"
+            f"Focus: {focus_line}\n"
+            f"Output file: {rel_target} (absolute: {target_file})\n\n"
+            "STRICT RULES:\n"
+            "- Do NOT edit any production source files, do NOT run git commit or git push.\n"
+            "- Write ONLY the audit markdown file at the Output file path above using the exact checklist format below.\n"
+            "- Keep each finding title concise and human-readable with NO file paths or line numbers in the title (put paths on the 📍 line instead).\n"
+            "- Under each finding, optionally include `Story: As a <user>, I want <goal> so I can <outcome>.`, `Verify: <repro or test command>`, and `Guardrails: <invariant not to break>`.\n"
+            "- Print clear phase progress lines (=== Phase 0: Security ===, === Phase 1: Reconnaissance ===, === Phase 2: Synthesis ===, === Phase 3: Report ===) as you work.\n"
+            "- Do NOT ask interactive questions; complete autonomously and exit 0.\n\n"
+        )
+    else:
+        branch_line = f"Audit branch: {audit_branch}\n" if audit_branch else ""
+        header = (
+            f"You are running pass {pass_num} of {max_passes} of an autonomous codebase audit convergence loop on: {repo_root}\n"
+            f"Mode: {norm_mode}\n"
+            f"Scope: {scope_csv}\n"
+            f"Depth: {depth}\n"
+            f"Focus: {focus_line}\n"
+            + branch_line
+            + f"Output file: {rel_target} (absolute: {target_file})\n\n"
+            "STRICT LOOP RULES:\n"
+            "- Run fresh Phases 0-3 reconnaissance on the CURRENT codebase state and write the pass audit markdown file at the Output file path above.\n"
+            "- If Phase 2 finds ZERO surviving in-scope findings, write `None found.` under the in-scope section and exit 0 immediately (signals convergence).\n"
+            "- Otherwise execute Phase 4: fix every surviving in-scope finding in priority order (P0 -> P3), verify with the project's test/lint/build command, make one local git commit per finding on the audit branch, and immediately mark each fixed finding `- [x]` with `↳ Fixed: <summary> (<sha>)` in the Output file.\n"
+            "- NEVER run `git push`. Leave commits local on the audit branch for human review.\n"
+            "- Keep each finding title concise and human-readable with NO file paths or line numbers in the title.\n"
+            "- Print clear phase progress lines (=== Phase 0: Security ===, === Phase 1: Reconnaissance ===, === Phase 2: Synthesis ===, === Phase 3: Report ===, === Phase 4: Remediation ===) as you work.\n"
+            "- Do NOT ask interactive questions; complete this pass autonomously and exit 0.\n\n"
+        )
+    return header + wf_text
 
 
 _AUDIT_ITEM_RE = re.compile(
     r"^\s*-\s+\[(?P<done>[ xX])\]\s+"
-    r"(?:~~)?"
+    r"(?:~~\s*)?"
     r"\*\*\[(?P<num>\d+)\]\s+\[(?P<sev>P[0-3])\]\s+(?P<cat>[^*]+?)\*\*"
     r"\s*(?:—|--|-)\s*"
+    r"(?:~~\s*)?"
     r"(?P<title>.+?)"
-    r"(?:~~(?:\s+\*\*COMPLETED\s+(?P<completed>[^*]+)\*\*)?)?\s*$"
+    r"(?:\s*~~)?(?:\s+\*\*COMPLETED\s+(?P<completed>[^*]+)\*\*)?\s*$"
 )
 
 
@@ -165,16 +263,37 @@ def parse_audit_markdown_file(md_path: Path, repo_root: Path) -> dict:
                 "category": m.group("cat").strip(),
                 "title": m.group("title").strip(),
                 "done": m.group("done").lower() == "x",
+                "story": "",
                 "what": "",
                 "why": "",
+                "verify": "",
+                "guardrails": "",
                 "location": "",
+                "fixed_note": "",
+                "fix_sha": "",
+                "blocked_note": "",
             }
             continue
         if current_item is not None and s:
             if s.startswith("📍"):
                 current_item["location"] = s.lstrip("📍").strip()
             elif s.startswith("↳"):
-                pass
+                note = s.lstrip("↳").strip()
+                m_fix = re.match(r"^Fixed\s*:\s*(.+)$", note, re.IGNORECASE)
+                m_blk = re.match(r"^Blocked\s*:\s*(.+)$", note, re.IGNORECASE)
+                if m_fix:
+                    current_item["fixed_note"] = m_fix.group(1).strip()
+                    m_sha = re.search(r"\b([0-9a-f]{7,40})\b", current_item["fixed_note"], re.IGNORECASE)
+                    if m_sha:
+                        current_item["fix_sha"] = m_sha.group(1)
+                elif m_blk:
+                    current_item["blocked_note"] = m_blk.group(1).strip()
+            elif re.match(r"^(?:\*\*)?Story:(?:\*\*)?\s*", s, re.IGNORECASE):
+                current_item["story"] = re.sub(r"^(?:\*\*)?Story:(?:\*\*)?\s*", "", s, flags=re.IGNORECASE).strip()
+            elif re.match(r"^(?:\*\*)?Verify:(?:\*\*)?\s*", s, re.IGNORECASE):
+                current_item["verify"] = re.sub(r"^(?:\*\*)?Verify:(?:\*\*)?\s*", "", s, flags=re.IGNORECASE).strip()
+            elif re.match(r"^(?:\*\*)?(?:Guardrails?|Do Not Break):(?:\*\*)?\s*", s, re.IGNORECASE):
+                current_item["guardrails"] = re.sub(r"^(?:\*\*)?(?:Guardrails?|Do Not Break):(?:\*\*)?\s*", "", s, flags=re.IGNORECASE).strip()
             else:
                 clean = s[2:-2].strip() if (s.startswith("~~") and s.endswith("~~") and len(s) >= 4) else s
                 explainers.append(clean)
@@ -494,7 +613,7 @@ def _apply_dependency_edges(
             du = dep_raw.strip().upper()
             if tu == du or tu not in by_id or du not in by_id:
                 continue
-            if by_id[tu].status == "done":
+            if by_id[tu].status in ("done", "archived"):
                 continue
             if du in deps_map[tu]:
                 continue
@@ -527,7 +646,7 @@ def _apply_dependency_edges(
 def resequence_backlog_dependencies(roadmap_path: Path) -> dict:
     """Deterministically wire safe [depends: ...] edges across open tickets sharing files or modules."""
     items = parse_roadmap(roadmap_path)
-    open_items = [it for it in items if it.status != "done"]
+    open_items = [it for it in items if it.status not in ("done", "archived")]
     if len(open_items) < 2:
         return {
             "ok": True,
@@ -619,7 +738,7 @@ def resequence_backlog_llm(roadmap_path: Path) -> dict:
         return base
 
     items = parse_roadmap(roadmap_path)
-    open_items = [it for it in items if it.status != "done"]
+    open_items = [it for it in items if it.status not in ("done", "archived")]
     if len(open_items) < 2:
         return base
 
@@ -728,6 +847,873 @@ def resequence_backlog_llm(roadmap_path: Path) -> dict:
     }
 
 
+_STALE_PATH_RE = re.compile(
+    r"(?<!://)(?:`|\b)((?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8})(:\d+)?(?:`|\b)"
+)
+_CREATE_VERB_RE = re.compile(
+    r"\b(?:add|adding|create|creating|new|write|writing|introduce|introducing|scaffold|scaffolding|generate|generating|save|saving|output)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:file\s+)?$",
+    re.IGNORECASE,
+)
+_URL_HOST_PREFIX_RE = re.compile(
+    r"^(?:www\.|[a-z0-9-]+\.(?:com|org|net|io|dev|app|ai|edu|gov|co)/)",
+    re.IGNORECASE,
+)
+_ROADMAP_CHORE_RE = re.compile(r"^(?:chore|docs)\(roadmap\):", re.IGNORECASE)
+
+
+def _extract_ticket_file_refs(it: RoadmapItem, repo_root: Path | None = None) -> list[tuple[str, bool, bool]]:
+    """Return list of (posix_rel_path, has_line_num, preceded_by_create_verb) preserving case."""
+    seen: dict[str, tuple[bool, bool]] = {}
+    repo_prefix = (repo_root.resolve().as_posix().rstrip("/") + "/") if repo_root is not None else ""
+    chunks = [it.title or ""] + list(it.details or [])
+    for chunk in chunks:
+        for m in _STALE_PATH_RE.finditer(chunk):
+            start = m.start()
+            # Skip URLs (e.g. https://host/a/b.js or user@host/path.py)
+            before = chunk[max(0, start - 12):start]
+            if "://" in before or before.endswith("@"):
+                continue
+            raw_fp = m.group(1)
+            if raw_fp.startswith("./"):
+                raw_fp = raw_fp[2:]
+            fp = raw_fp.replace("\\", "/")
+            # Handle absolute POSIX paths (e.g. /data/dev/repo/start.sh) without false-positive missing-file flags
+            if start > 0 and chunk[start - 1] == "/":
+                abs_fp = "/" + fp.lstrip("/")
+                if repo_prefix and abs_fp.startswith(repo_prefix):
+                    fp = abs_fp[len(repo_prefix):]
+                else:
+                    continue
+            if not fp or _URL_HOST_PREFIX_RE.match(fp):
+                continue
+            fp_lower = fp.lower()
+            if fp_lower.startswith(("docs/audits/", "docs/mockups/", ".roadmap/")):
+                continue
+            has_line = bool(m.group(2))
+            prefix_ctx = chunk[max(0, start - 40):start]
+            is_create = bool(_CREATE_VERB_RE.search(prefix_ctx))
+            prev = seen.get(fp)
+            if prev is None:
+                seen[fp] = (has_line, is_create)
+            else:
+                # If any reference has a line number or isn't a create verb, keep the stronger signal
+                seen[fp] = (prev[0] or has_line, prev[1] and is_create)
+    return [(fp, info[0], info[1]) for fp, info in seen.items()]
+
+
+def _git_output(repo_root: Path, args: list[str], *, timeout: int = 10) -> str:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        return res.stdout if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _worktree_is_dirty(wt: Path) -> bool:
+    if not (wt.exists() and (wt / ".git").exists()):
+        return False
+    out = _git_output(wt, ["status", "--porcelain"])
+    for ln in out.splitlines():
+        if ln.strip():
+            return True
+    return False
+
+
+def _build_stale_summary(signals: list[dict]) -> str:
+    if not signals:
+        return "Marked done via stale check."
+    top = signals[0].get("summary", "").strip()
+    if len(signals) == 1:
+        return f"Marked done via stale check: {top}"
+    return f"Marked done via stale check: {top} (+{len(signals) - 1} more signal(s))"
+
+
+def check_stale_tickets(roadmap_path: Path) -> dict:
+    """Fast deterministic scan of open tickets against git branches, commit history, and repo files."""
+    resolved_rm = roadmap_path.resolve()
+    repo_root = resolved_rm.parent
+    items = parse_roadmap(resolved_rm)
+    open_items = [it for it in items if it.status not in ("done", "archived")]
+    checked_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if not open_items:
+        return {
+            "ok": True,
+            "mode": "deterministic",
+            "open_count": 0,
+            "stale": [],
+            "stale_count": 0,
+            "checked_at": checked_at,
+            "message": "No open tickets to check.",
+        }
+
+    in_git = is_git_repo(repo_root)
+    active_ids = {str(r.get("id", "")).upper() for r in active_runs_info(resolved_rm) if r.get("id")}
+
+    head_sha = ""
+    head_subject = ""
+    merged_branches: dict[str, str] = {}
+    merge_commits: list[tuple[str, str]] = []
+    recent_commits: list[tuple[str, str]] = []
+
+    if in_git:
+        head_line = _git_output(repo_root, ["log", "-n", "1", "--format=%h%x09%s"]).strip()
+        if "\t" in head_line:
+            head_sha, head_subject = head_line.split("\t", 1)
+        elif head_line:
+            head_sha = head_line
+
+        for ln in _git_output(
+            repo_root,
+            ["branch", "--merged", "HEAD", "--format=%(refname:short)\t%(objectname:short)"],
+        ).splitlines():
+            parts = ln.split("\t", 1)
+            if len(parts) == 2 and parts[0].strip():
+                merged_branches[parts[0].strip()] = parts[1].strip()
+
+        for ln in _git_output(repo_root, ["log", "-n", "200", "--merges", "--format=%h%x09%s"]).splitlines():
+            parts = ln.split("\t", 1)
+            if len(parts) == 2:
+                merge_commits.append((parts[0].strip(), parts[1].strip()))
+
+        for ln in _git_output(repo_root, ["log", "-n", "300", "--format=%h%x09%s"]).splitlines():
+            parts = ln.split("\t", 1)
+            if len(parts) == 2:
+                subj = parts[1].strip()
+                if not _ROADMAP_CHORE_RE.match(subj):
+                    recent_commits.append((parts[0].strip(), subj))
+
+    deleted_cache: dict[str, tuple[str, str] | None] = {}
+
+    def lookup_deleted_in_git(fp: str) -> tuple[str, str] | None:
+        if not in_git:
+            return None
+        if fp in deleted_cache:
+            return deleted_cache[fp]
+        out = _git_output(
+            repo_root,
+            ["log", "-n", "1", "--diff-filter=D", "--format=%h%x09%s", "--", fp],
+        ).strip()
+        if out:
+            parts = out.split("\t", 1)
+            val = (parts[0].strip(), parts[1].strip() if len(parts) > 1 else "")
+        else:
+            val = None
+        deleted_cache[fp] = val
+        return val
+
+    stale_entries: list[dict] = []
+
+    for it in open_items:
+        uid = it.id.upper()
+        signals: list[dict] = []
+        id_re = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(it.id)}(?![A-Za-z0-9_-])", re.IGNORECASE)
+
+        # 1. Already-merged ticket branch (local branch or merge commit in HEAD)
+        if in_git and uid not in active_ids:
+            branch = worktree_branch_for(it.id)
+            wt = worktree_path_for(repo_root, it.id)
+            wt_dirty = _worktree_is_dirty(wt)
+            found_merge = False
+            if branch in merged_branches and not wt_dirty:
+                b_sha = merged_branches[branch]
+                wt_exists = wt.exists() and (wt / ".git").exists()
+                # Avoid flagging a brand-new worktree just branched at HEAD with 0 commits
+                if b_sha != head_sha or not wt_exists or bool(id_re.search(head_subject)):
+                    signals.append({
+                        "kind": "merged_branch",
+                        "summary": f"Ticket branch '{branch}' is already merged into HEAD ({b_sha})",
+                        "sha": b_sha or None,
+                        "path": None,
+                    })
+                    found_merge = True
+            if not found_merge:
+                branch_re = re.compile(rf"(?<![A-Za-z0-9/_-]){re.escape(branch)}(?![A-Za-z0-9/_-])", re.IGNORECASE)
+                for m_sha, m_subj in merge_commits:
+                    if branch_re.search(m_subj):
+                        signals.append({
+                            "kind": "merged_branch",
+                            "summary": f"Merge commit {m_sha} merged '{branch}': {m_subj}",
+                            "sha": m_sha or None,
+                            "path": None,
+                        })
+                        break
+
+        # 2. Git log commit references matching ticket ID
+        if in_git:
+            matched_commits = [(c_sha, c_subj) for c_sha, c_subj in recent_commits if id_re.search(c_subj)]
+            if matched_commits:
+                top_sha, top_subj = matched_commits[0]
+                extra = f" (+{len(matched_commits) - 1} more)" if len(matched_commits) > 1 else ""
+                signals.append({
+                    "kind": "commit_ref",
+                    "summary": f"Referenced in commit {top_sha}: {top_subj}{extra}",
+                    "sha": top_sha,
+                    "path": None,
+                })
+
+        # 3. Missing / deleted file paths referenced in open tickets
+        for fp, has_line, is_create in _extract_ticket_file_refs(it, repo_root=repo_root):
+            target = repo_root / fp
+            if target.exists():
+                continue
+            del_info = lookup_deleted_in_git(fp)
+            if del_info:
+                d_sha, d_subj = del_info
+                signals.append({
+                    "kind": "deleted_file",
+                    "summary": f"Referenced file '{fp}' was deleted in commit {d_sha}" + (f" ({d_subj})" if d_subj else ""),
+                    "sha": d_sha or None,
+                    "path": fp,
+                })
+            elif has_line or not is_create:
+                signals.append({
+                    "kind": "missing_file",
+                    "summary": f"Referenced file '{fp}' does not exist in the repository",
+                    "sha": None,
+                    "path": fp,
+                })
+
+        # 4. Historical match against previously archived or completed tickets in ROADMAP.md
+        def _title_tokens(txt: str) -> set[str]:
+            clean, _ = _clean_display_title(txt or "")
+            return {w for w in re.findall(r"[a-z0-9]{3,}", clean.lower()) if w not in ("the", "and", "for", "with", "from", "that", "this", "into")}
+
+        my_toks = _title_tokens(it.title)
+        if len(my_toks) >= 3:
+            for prev in items:
+                if prev.id.upper() == uid or prev.status not in ("archived", "done"):
+                    continue
+                prev_toks = _title_tokens(prev.title)
+                if not prev_toks:
+                    continue
+                overlap = len(my_toks & prev_toks) / max(len(my_toks), len(prev_toks))
+                if overlap >= 0.75:
+                    prev_lbl = "archived" if prev.status == "archived" else "completed"
+                    signals.append({
+                        "kind": "history_match",
+                        "summary": f"Matches previously {prev_lbl} ticket {prev.id}: {prev.title}",
+                        "sha": None,
+                        "path": None,
+                    })
+                    break
+
+        if signals:
+            high_kinds = {"merged_branch", "commit_ref", "deleted_file"}
+            confidence = "high" if any(s["kind"] in high_kinds for s in signals) else "medium"
+            suggested_sha = next((s["sha"] for s in signals if s.get("sha")), None)
+            stale_entries.append({
+                "id": it.id,
+                "title": it.title,
+                "status": it.status,
+                "section": it.section,
+                "confidence": confidence,
+                "signals": signals,
+                "suggested_sha": suggested_sha,
+                "suggested_summary": _build_stale_summary(signals),
+            })
+
+    msg = (
+        f"Found {len(stale_entries)} potentially stale ticket(s) out of {len(open_items)} open."
+        if stale_entries
+        else f"All {len(open_items)} open ticket(s) look current — no stale signals detected."
+    )
+    return {
+        "ok": True,
+        "mode": "deterministic",
+        "open_count": len(open_items),
+        "stale": stale_entries,
+        "stale_count": len(stale_entries),
+        "checked_at": checked_at,
+        "message": msg,
+    }
+
+
+def check_stale_tickets_llm(roadmap_path: Path) -> dict:
+    """Run deterministic stale check, then ask the Planner CLI to flag semantically shipped/obsolete tickets."""
+    base = check_stale_tickets(roadmap_path)
+    resolved_rm = roadmap_path.resolve()
+    repo_root = resolved_rm.parent
+    items = parse_roadmap(resolved_rm)
+    open_items = [it for it in items if it.status not in ("done", "archived")]
+    if not open_items:
+        return base
+
+    cfg = load_config(resolved_rm)
+    installed = detect_installed_clis()
+    roles = effective_roles(cfg, installed)
+    models = effective_models(cfg)
+    planner_cli = (roles.get("planner") or "").strip().lower()
+    planner_model = _sanitize_model_id(models.get("planner", ""))
+    if not planner_cli or planner_cli == "none":
+        planner_cli = (roles.get("builder") or "").strip().lower()
+        planner_model = _sanitize_model_id(models.get("builder", ""))
+    if not planner_cli or planner_cli == "none":
+        base["message"] = f"{base['message']} (No CLI available for LLM review.)"
+        return base
+
+    recent_log = _git_output(repo_root, ["log", "-n", "40", "--oneline"]).strip() if is_git_repo(repo_root) else ""
+    ticket_lines = []
+    for it in open_items[:60]:
+        tags = f" [{', '.join(it.tags)}]" if it.tags else ""
+        details_snip = (" — " + " | ".join(it.details[:2])) if it.details else ""
+        ticket_lines.append(f"- {it.id} ({it.status}, {it.section}){tags}: {it.title}{details_snip}")
+
+    det_notes = [
+        f"- {s['id']}: " + "; ".join(sig["summary"] for sig in s["signals"])
+        for s in base["stale"]
+    ]
+    prompt = (
+        "You are a software architect reviewing open ROADMAP.md tickets against recent repository activity.\n"
+        "Identify ONLY open tickets that are clearly already shipped, superseded, or obsolete based on the "
+        "recent git log and codebase context. Do not flag tickets that are still genuinely unbuilt.\n\n"
+        + (f"RECENT GIT LOG:\n{recent_log}\n\n" if recent_log else "")
+        + "OPEN TICKETS:\n" + "\n".join(ticket_lines) + "\n\n"
+        + (f"DETERMINISTIC SIGNALS ALREADY FOUND:\n" + "\n".join(det_notes) + "\n\n" if det_notes else "")
+        + "Respond with ONLY valid JSON (no markdown fences, no commentary) matching this exact schema:\n"
+        '{"stale": [{"id": "TICKET_ID", "confidence": "high|medium", "reason": "short concrete reason", "sha": "optional short sha"}]}\n'
+        'If no tickets look stale, return {"stale": []}.'
+    )
+    _cmd_fn = resolve_override("command_for_cli", command_for_cli)
+    resolved = _cmd_fn(planner_cli, prompt, model=planner_model) if planner_model else _cmd_fn(planner_cli, prompt)
+    if not resolved:
+        return base
+    _, cmd = resolved
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=90,
+            check=False,
+        )
+        raw_out = proc.stdout.decode("utf-8", errors="replace")
+    except Exception:
+        return base
+
+    parsed_obj: dict | None = None
+    candidates = [raw_out]
+    for line in raw_out.splitlines():
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                ev = json.loads(s)
+                if isinstance(ev, dict):
+                    if "stale" in ev and isinstance(ev["stale"], list):
+                        parsed_obj = ev
+                        break
+                    txt = ev.get("result") or ev.get("text") or ""
+                    if isinstance(txt, str) and "{" in txt:
+                        candidates.append(txt)
+            except Exception:
+                pass
+    if parsed_obj is None:
+        for cand in reversed(candidates):
+            m = re.search(r"\{[\s\S]*\"stale\"[\s\S]*\}", cand)
+            if m:
+                try:
+                    obj = json.loads(m.group(0))
+                    if isinstance(obj, dict) and isinstance(obj.get("stale"), list):
+                        parsed_obj = obj
+                        break
+                except Exception:
+                    continue
+
+    if not parsed_obj:
+        base["mode"] = "llm"
+        base["message"] = f"{base['message']} (LLM review returned no structured findings.)"
+        return base
+
+    open_by_id = {it.id.upper(): it for it in open_items}
+    stale_by_id: dict[str, dict] = {entry["id"].upper(): entry for entry in base["stale"]}
+    merged_stale: list[dict] = list(base["stale"])
+
+    for raw in parsed_obj.get("stale") or []:
+        if not isinstance(raw, dict):
+            continue
+        tid = str(raw.get("id", "")).strip().upper()
+        reason = str(raw.get("reason", "")).strip()
+        if not tid or tid not in open_by_id or not reason:
+            continue
+        conf = str(raw.get("confidence", "medium")).strip().lower()
+        if conf not in ("high", "medium"):
+            conf = "medium"
+        sha_raw = str(raw.get("sha") or "").strip()
+        sha_val = sha_raw if re.fullmatch(r"[0-9a-fA-F]{6,40}", sha_raw) else None
+        sig = {
+            "kind": "llm_review",
+            "summary": f"LLM review ({planner_cli}): {reason}",
+            "sha": sha_val,
+            "path": None,
+        }
+        if tid in stale_by_id:
+            entry = stale_by_id[tid]
+            entry["signals"].append(sig)
+            if conf == "high":
+                entry["confidence"] = "high"
+            if not entry.get("suggested_sha") and sha_val:
+                entry["suggested_sha"] = sha_val
+        else:
+            it = open_by_id[tid]
+            entry = {
+                "id": it.id,
+                "title": it.title,
+                "status": it.status,
+                "section": it.section,
+                "confidence": conf,
+                "signals": [sig],
+                "suggested_sha": sha_val,
+                "suggested_summary": _build_stale_summary([sig]),
+            }
+            stale_by_id[tid] = entry
+            merged_stale.append(entry)
+
+    msg = (
+        f"Stale check ({planner_cli}): flagged {len(merged_stale)} ticket(s) out of {len(open_items)} open."
+        if merged_stale
+        else f"Stale check ({planner_cli}): all {len(open_items)} open ticket(s) look current."
+    )
+    return {
+        "ok": True,
+        "mode": "llm",
+        "open_count": base["open_count"],
+        "stale": merged_stale,
+        "stale_count": len(merged_stale),
+        "checked_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "message": msg,
+    }
+
+
+def _choose_enrichment_cli(roadmap_path: Path) -> tuple[str, str]:
+    cfg = load_config(roadmap_path)
+    installed = detect_installed_clis()
+    roles = effective_roles(cfg, installed)
+    models = effective_models(cfg)
+    cli = (roles.get("planner") or "").strip().lower()
+    model = _sanitize_model_id(models.get("planner", ""))
+    if not cli or cli == "none":
+        cli = (roles.get("builder") or "").strip().lower()
+        model = _sanitize_model_id(models.get("builder", ""))
+    return (cli if cli != "none" else ""), model
+
+
+def find_thin_tickets(roadmap_path: Path) -> dict:
+    """Deterministically detect open tickets that lack User Story, Technical Context, Files, or Verify."""
+    resolved_rm = roadmap_path.resolve()
+    items = parse_roadmap(resolved_rm)
+    open_items = [it for it in items if it.status not in ("done", "archived")]
+    thin: list[dict] = []
+    for it in open_items:
+        _, _, overview = _extract_completed_block(it.details)
+        _, _, overview = _extract_blocked_block(overview)
+        sec = _extract_structured_sections(it.title, overview)
+        missing: list[str] = []
+        if not sec["is_user_story"]:
+            missing.append("Story")
+        if not sec["technical_context"]:
+            missing.append("Technical Context")
+        if not sec["files"]:
+            missing.append("Files")
+        if not sec["verify"]:
+            missing.append("Verify")
+        if "Story" in missing or len(missing) >= 2:
+            thin.append({
+                "id": it.id,
+                "title": sec["display_title"],
+                "raw_title": it.title,
+                "status": it.status,
+                "section": it.section,
+                "missing": missing,
+            })
+    cli, _ = _choose_enrichment_cli(resolved_rm)
+    return {
+        "ok": True,
+        "open_count": len(open_items),
+        "thin": thin,
+        "thin_count": len(thin),
+        "planner_cli": cli,
+        "message": (
+            f"Found {len(thin)} basic ticket(s) out of {len(open_items)} open."
+            if thin
+            else f"All {len(open_items)} open ticket(s) already have structured details."
+        ),
+    }
+
+
+def _repo_context_snippet(repo_root: Path) -> str:
+    parts: list[str] = []
+    try:
+        top = sorted(
+            p.name + ("/" if p.is_dir() else "")
+            for p in repo_root.iterdir()
+            if not p.name.startswith(".") and p.name not in ("node_modules", "__pycache__", "dist", "build", "venv")
+        )[:30]
+        if top:
+            parts.append("TOP-LEVEL ENTRIES: " + ", ".join(top))
+    except OSError:
+        pass
+    pkg = repo_root / "package.json"
+    if pkg.exists() and pkg.is_file():
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8", errors="replace"))
+            scripts = data.get("scripts")
+            if isinstance(scripts, dict) and scripts:
+                parts.append("PACKAGE.JSON SCRIPTS: " + ", ".join(f"{k}={v}" for k, v in list(scripts.items())[:12]))
+        except Exception:
+            pass
+    if is_git_repo(repo_root):
+        log = _git_output(repo_root, ["log", "-n", "15", "--oneline"]).strip()
+        if log:
+            parts.append("RECENT GIT LOG:\n" + log)
+    return "\n".join(parts)
+
+
+def draft_ticket_enrichments(roadmap_path: Path, item_ids: list[str] | None = None) -> dict:
+    """Use the configured Planner CLI to draft structured ticket fields for selected open tickets."""
+    resolved_rm = roadmap_path.resolve()
+    repo_root = resolved_rm.parent
+    items = parse_roadmap(resolved_rm)
+    open_by_id = {it.id.upper(): it for it in items if it.status not in ("done", "archived")}
+    if item_ids:
+        wanted = [open_by_id[i.strip().upper()] for i in item_ids if i.strip().upper() in open_by_id]
+    else:
+        thin_ids = [t["id"].upper() for t in find_thin_tickets(resolved_rm)["thin"]]
+        wanted = [open_by_id[u] for u in thin_ids if u in open_by_id]
+    wanted = wanted[:15]
+    if not wanted:
+        return {"ok": True, "cli": "", "drafts": [], "count": 0, "message": "No matching open tickets to enrich."}
+
+    cli, model = _choose_enrichment_cli(resolved_rm)
+    if not cli:
+        return {"ok": False, "error": "No coding CLI available for enrichment.", "drafts": [], "count": 0}
+
+    ticket_blocks: list[str] = []
+    det_stale_by_id: dict[str, dict] = {}
+    try:
+        det_report = check_stale_tickets(resolved_rm)
+        for entry in det_report.get("stale") or []:
+            det_stale_by_id[str(entry.get("id", "")).upper()] = entry
+    except Exception:
+        pass
+    for it in wanted:
+        details_snip = (" | ".join(d.strip() for d in it.details[:4])) if it.details else "(no details yet)"
+        det_hint = ""
+        det_entry = det_stale_by_id.get(it.id.upper())
+        if det_entry:
+            det_hint = "\n  Deterministic stale signals: " + "; ".join(s.get("summary", "") for s in det_entry.get("signals", []))
+        ticket_blocks.append(f"- {it.id} ({it.section}, status={it.status}): {it.title}\n  Existing notes: {details_snip}{det_hint}")
+
+    repo_ctx = _repo_context_snippet(repo_root)
+    prompt = (
+        "You are a senior product engineer reviewing and enriching basic ROADMAP.md tickets.\n"
+        "For EACH ticket below, FIRST inspect the codebase and git history to check whether the ticket is STILL REQUIRED "
+        "or whether it has ALREADY BEEN BUILT/SHIPPED or is OBSOLETE/SUPERSEDED.\n"
+        "Rules:\n"
+        "- `status_check`: set to `\"already_shipped\"` if the work is already implemented in the repo, `\"obsolete\"` if superseded/no longer relevant, or `\"needed\"` if it still needs to be built.\n"
+        "- `stale_reason`: if `already_shipped` or `obsolete`, give 1 concise sentence citing concrete files/functions/commits proving it; otherwise `\"\"`.\n"
+        "- `stale_sha`: optional short commit SHA if `already_shipped`, else `\"\"`.\n"
+        "- If `status_check` is `\"needed\"`, populate ALL enrichment fields from the title and repo context:\n"
+        "  - `title`: concise human-readable title with NO file paths or line numbers.\n"
+        "  - `story`: MUST use `As a <user type>, I want <goal> so I can <outcome>.`\n"
+        "  - `technical_context`: 1-2 crisp sentences of root cause, architecture, or scope grounded in this repo.\n"
+        "  - `files`: list of concrete repo-relative file paths (with optional `:line`) relevant to this ticket, or [] if greenfield.\n"
+        "  - `verify`: concrete test/lint/repro command for Builder & Tester.\n"
+        "  - `guardrails`: 1 crisp invariant not to break.\n\n"
+        + (f"REPO CONTEXT:\n{repo_ctx}\n\n" if repo_ctx else "")
+        + "TICKETS TO CHECK & ENRICH:\n" + "\n".join(ticket_blocks) + "\n\n"
+        + "Respond with ONLY valid JSON (no markdown fences, no commentary) matching this exact schema:\n"
+        '{"enriched": [{"id": "ID", "status_check": "needed|already_shipped|obsolete", "stale_reason": "", "stale_sha": "", '
+        '"title": "...", "story": "As a ..., I want ... so I can ...", '
+        '"technical_context": "...", "files": ["path/file.ext"], "verify": "...", "guardrails": "..."}]}'
+    )
+    _cmd_fn = resolve_override("command_for_cli", command_for_cli)
+    resolved = _cmd_fn(cli, prompt, model=model) if model else _cmd_fn(cli, prompt)
+    if not resolved:
+        return {"ok": False, "error": f"CLI '{cli}' unavailable for enrichment.", "drafts": [], "count": 0}
+    _, cmd = resolved
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+        raw_out = proc.stdout.decode("utf-8", errors="replace")
+    except Exception as exc:
+        return {"ok": False, "error": f"Enrichment CLI failed: {exc}", "drafts": [], "count": 0}
+
+    parsed_obj: dict | None = None
+    candidates = [raw_out]
+    for line in raw_out.splitlines():
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                ev = json.loads(s)
+                if isinstance(ev, dict):
+                    if "enriched" in ev and isinstance(ev["enriched"], list):
+                        parsed_obj = ev
+                        break
+                    txt = ev.get("result") or ev.get("text") or ""
+                    if isinstance(txt, str) and "{" in txt:
+                        candidates.append(txt)
+            except Exception:
+                pass
+    if parsed_obj is None:
+        for cand in reversed(candidates):
+            m = re.search(r"\{[\s\S]*\"enriched\"[\s\S]*\}", cand)
+            if m:
+                try:
+                    obj = json.loads(m.group(0))
+                    if isinstance(obj, dict) and isinstance(obj.get("enriched"), list):
+                        parsed_obj = obj
+                        break
+                except Exception:
+                    continue
+
+    if not parsed_obj:
+        return {
+            "ok": False,
+            "cli": cli,
+            "error": "Planner LLM did not return structured enrichment JSON.",
+            "drafts": [],
+            "count": 0,
+        }
+
+    wanted_map = {it.id.upper(): it for it in wanted}
+    drafts: list[dict] = []
+    for raw in parsed_obj.get("enriched") or []:
+        if not isinstance(raw, dict):
+            continue
+        tid = str(raw.get("id", "")).strip().upper()
+        if tid not in wanted_map:
+            continue
+        orig = wanted_map[tid]
+        clean_t, extra_f = _clean_display_title(str(raw.get("title") or orig.title).strip() or orig.title)
+        raw_files = raw.get("files") or []
+        if isinstance(raw_files, str):
+            raw_files = _split_file_loc_list(raw_files)
+        files: list[str] = []
+        seen_f: set[str] = set()
+        for fp in list(raw_files) + extra_f:
+            s_fp = str(fp).strip().strip("`")
+            if s_fp and s_fp.lower() not in seen_f:
+                files.append(s_fp)
+                seen_f.add(s_fp.lower())
+        status_chk = str(raw.get("status_check") or "needed").strip().lower()
+        if status_chk not in ("needed", "already_shipped", "obsolete"):
+            status_chk = "needed"
+        stale_reason = " ".join(str(raw.get("stale_reason") or "").strip().split())
+        sha_raw = str(raw.get("stale_sha") or "").strip()
+        stale_sha = sha_raw if re.fullmatch(r"[0-9a-fA-F]{6,40}", sha_raw) else ""
+        drafts.append({
+            "id": orig.id,
+            "before_title": orig.title,
+            "status_check": status_chk,
+            "stale_reason": stale_reason,
+            "stale_sha": stale_sha,
+            "title": clean_t,
+            "story": " ".join(str(raw.get("story") or "").strip().split()),
+            "technical_context": " ".join(str(raw.get("technical_context") or "").strip().split()),
+            "files": files,
+            "verify": " ".join(str(raw.get("verify") or "").strip().split()),
+            "guardrails": " ".join(str(raw.get("guardrails") or "").strip().split()),
+        })
+
+    return {
+        "ok": True,
+        "cli": cli,
+        "drafts": drafts,
+        "count": len(drafts),
+        "message": f"Drafted enrichment for {len(drafts)} ticket(s) via {cli}.",
+    }
+
+
+_ENRICH_MANAGED_RE = re.compile(
+    r"^\s*-\s*\*\*(?:Story|Technical Context|Root Cause|Files|Code Locations|Verify|Verification|Guardrails?|Do Not Break):\*\*",
+    re.IGNORECASE,
+)
+
+
+def _is_title_only_item(it: RoadmapItem) -> bool:
+    if any(str(d or "").strip() for d in (it.details or [])):
+        return False
+    st = _extract_structured_sections(it.title, it.details)
+    return not any([
+        (st.get("story") or "").strip(),
+        st.get("technical_context"),
+        st.get("files"),
+        (st.get("verify") or "").strip(),
+        (st.get("guardrails") or "").strip(),
+        st.get("criteria"),
+    ])
+
+
+def auto_enrich_ticket_if_bare(roadmap_path: Path, item: RoadmapItem) -> tuple[RoadmapItem, str]:
+    """If `item` only has a title, silently enrich it via Planner LLM without pausing."""
+    if not _is_title_only_item(item):
+        return item, "skipped"
+    try:
+        draft_res = draft_ticket_enrichments(roadmap_path, [item.id])
+    except Exception as exc:
+        return item, f"error: {exc}"
+    if not draft_res.get("ok"):
+        return item, str(draft_res.get("error") or "enrichment failed")
+    drafts = [d for d in (draft_res.get("drafts") or []) if str(d.get("id", "")).upper() == item.id.upper()]
+    if not drafts:
+        return item, "no draft returned"
+    d = drafts[0]
+    has_fields = any([d.get("story"), d.get("technical_context"), d.get("files"), d.get("verify"), d.get("guardrails")])
+    if not has_fields:
+        return item, str(d.get("stale_reason") or "no structured fields returned")
+    apply_res = apply_ticket_enrichments(roadmap_path, [d])
+    if not apply_res.get("ok"):
+        return item, str(apply_res.get("error") or "apply failed")
+    refreshed = next((i for i in parse_roadmap(roadmap_path) if i.id.upper() == item.id.upper()), None)
+    return (refreshed or item), "enriched"
+
+
+def apply_ticket_enrichments(roadmap_path: Path, drafts: list[dict]) -> dict:
+    """Safely write approved enriched ticket sections into ROADMAP.md while preserving IDs, tags, and depends."""
+    if not drafts:
+        return {"ok": True, "applied": [], "count": 0, "errors": []}
+    resolved_rm = roadmap_path.resolve()
+    applied: list[str] = []
+    errors: list[dict] = []
+
+    with roadmap_lock(resolved_rm):
+        items = parse_roadmap(resolved_rm)
+        by_id = {it.id.upper(): it for it in items}
+        lines = resolved_rm.read_text(encoding="utf-8").splitlines()
+
+        # Process from bottom of file to top so line indices never shift for earlier tickets
+        ordered_drafts: list[tuple[int, RoadmapItem, dict]] = []
+        for d in drafts:
+            if not isinstance(d, dict):
+                continue
+            tid = str(d.get("id", "")).strip().upper()
+            match = by_id.get(tid)
+            if not match:
+                errors.append({"id": tid or "?", "error": "Ticket not found"})
+                continue
+            if match.status in ("done", "archived"):
+                continue
+            ordered_drafts.append((match.line - 1, match, d))
+
+        ordered_drafts.sort(key=lambda x: x[0], reverse=True)
+
+        for idx, match, d in ordered_drafts:
+            if not (0 <= idx < len(lines)):
+                continue
+            orig_line = lines[idx]
+            base_indent = len(orig_line) - len(orig_line.lstrip(" "))
+            child_indent = " " * (base_indent + 2) if match.kind == "checkbox" else ""
+
+            # Update title cleanly on checkbox line while preserving ID, tags, and [depends: ...]
+            new_title = str(d.get("title") or "").strip()
+            if match.kind == "checkbox" and new_title:
+                cm = CHECKBOX_RE.match(orig_line)
+                if cm:
+                    mark_prefix = f"{cm.group(1)}[{cm.group(2)}] "
+                    body = cm.group(3).strip()
+                    # Preserve existing tags (including [depends: ...]) and explicit ID token
+                    tags = re.findall(r"\[[^\]]+\]", body)
+                    id_prefix = f"`{match.id}` " if re.match(rf"^`?{re.escape(match.id)}`?[\s:—–-]+", body) else ""
+                    dep_tags = [t for t in tags if re.match(r"^\[(?:depends|blocked-by|requires|after)\s*:", t, re.IGNORECASE)]
+                    other_tags = [t for t in tags if t not in dep_tags]
+                    if not any(re.match(r"^\[enriched\]$", t, re.IGNORECASE) for t in other_tags):
+                        other_tags.append("[Enriched]")
+                    lead_tags = (" ".join(other_tags) + " ") if other_tags else ""
+                    tail_deps = (" " + " ".join(dep_tags)) if dep_tags else ""
+                    lines[idx] = f"{mark_prefix}{id_prefix}{lead_tags}{new_title}{tail_deps}".rstrip()
+
+            # Locate existing child detail block
+            end = idx + 1
+            while end < len(lines):
+                nxt = lines[end]
+                nxt_s = nxt.strip()
+                if nxt_s.startswith("#") or nxt_s == "---":
+                    break
+                if match.kind == "checkbox" and nxt_s:
+                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                    if nxt_indent <= base_indent or CHECKBOX_RE.match(nxt):
+                        break
+                end += 1
+
+            # Keep non-managed bullets (e.g. **Blocked:**, custom criteria) while replacing managed enrichment bullets
+            preserved: list[str] = []
+            for ln in lines[idx + 1:end]:
+                if not ln.strip():
+                    continue
+                if _ENRICH_MANAGED_RE.match(ln):
+                    continue
+                preserved.append(ln)
+
+            new_bullets: list[str] = []
+            story = str(d.get("story") or "").strip()
+            tech = str(d.get("technical_context") or "").strip()
+            files_list = [str(f).strip().strip("`") for f in (d.get("files") or []) if str(f).strip()]
+            verify = str(d.get("verify") or "").strip()
+            guardrails = str(d.get("guardrails") or "").strip()
+
+            if story:
+                new_bullets.append(f"{child_indent}- **Story:** {story}")
+            if tech:
+                new_bullets.append(f"{child_indent}- **Technical Context:** {tech}")
+            if files_list:
+                new_bullets.append(f"{child_indent}- **Files:** " + ", ".join(f"`{fp}`" for fp in files_list))
+            if verify:
+                new_bullets.append(f"{child_indent}- **Verify:** {verify}")
+            if guardrails:
+                new_bullets.append(f"{child_indent}- **Guardrails:** {guardrails}")
+
+            replacement_block = new_bullets + preserved
+            lines[idx + 1:end] = replacement_block
+            applied.append(match.id)
+
+        committed = False
+        if applied:
+            write_text_atomic(resolved_rm, "\n".join(lines) + "\n")
+            repo_root = resolved_rm.parent
+            if is_git_repo(repo_root):
+                try:
+                    rel_rm = resolved_rm.relative_to(repo_root).as_posix()
+                except ValueError:
+                    rel_rm = resolved_rm.name
+                # Only auto-commit if ROADMAP.md is tracked or modified in git; commit ONLY ROADMAP.md (-o)
+                ls_chk = subprocess.run(
+                    ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", "--", rel_rm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                if ls_chk.returncode == 0:
+                    id_summary = ", ".join(reversed(applied[:5])) + (f" (+{len(applied) - 5} more)" if len(applied) > 5 else "")
+                    c_res = subprocess.run(
+                        ["git", "-C", str(repo_root), "commit", "-o", "-m", f"chore(roadmap): enrich {id_summary}", "--", rel_rm],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    committed = c_res.returncode == 0
+
+    applied.reverse()
+    return {"ok": True, "applied": applied, "count": len(applied), "committed": committed, "errors": errors}
+
+
 def _insert_block_before_heading(lines: list[str], block_lines: list[str], heading_re: str) -> None:
     insert_idx = len(lines)
     for idx, ln in enumerate(lines):
@@ -737,25 +1723,9 @@ def _insert_block_before_heading(lines: list[str], block_lines: list[str], headi
     lines[insert_idx:insert_idx] = block_lines + [""]
 
 
-def import_audit_findings_to_roadmap(
-    roadmap_path: Path,
-    finding_nums: list[int],
-    rel_file: str | None = None,
-) -> list[str]:
-    latest = parse_latest_audit(roadmap_path, rel_file=rel_file)
-    if not latest.get("exists"):
-        return []
-    wanted = {int(n) for n in finding_nums}
-    items = parse_roadmap(roadmap_path)
-    existing_titles = [it.title for it in items if it.title]
-    selected = [
-        f for f in latest["findings"]
-        if int(f["num"]) in wanted and not any(f["title"] in t for t in existing_titles)
-    ]
-    if not selected:
-        return []
-    # Detect the repo's dominant ID prefix (falling back to project-derived initials like FC, MC) and highest numeric suffix
-    default_prefix = derive_project_prefix(roadmap_path.resolve().parent.name)
+def _next_audit_ticket_prefix_and_num(items: list[RoadmapItem], repo_root: Path) -> tuple[str, int, int]:
+    """Return (prefix, max_num, zero_pad) using the repo's dominant ticket ID pattern."""
+    default_prefix = derive_project_prefix(repo_root.name)
     prefix_counts: dict[str, int] = {}
     prefix_max: dict[str, int] = {}
     for it in items:
@@ -768,6 +1738,159 @@ def import_audit_findings_to_roadmap(
     prefix = max(prefix_counts, key=lambda k: (prefix_counts[k], k == default_prefix)) if prefix_counts else default_prefix
     max_num = prefix_max.get(prefix, 0)
     pad = 2 if max_num < 100 else 3
+    return prefix, max_num, pad
+
+
+def _format_audit_ticket_lines(f: dict, nid: str, *, status: str, date_tag: str, today: str, fallback_sha: str) -> list[str]:
+    clean_title, title_locs = _clean_display_title(f["title"])
+    sha = (f.get("fix_sha") or fallback_sha or "").strip()
+    stamp = f" ({today}, {sha[:7]})" if sha else f" ({today})"
+    mark = "x" if status == "done" else ("!" if status == "blocked" else " ")
+    suffix = stamp if status == "done" else ""
+    out: list[str] = [f"- [{mark}] `{nid}` [{f['sev']} {f['category']}]{date_tag} {clean_title}{suffix}"]
+    if f.get("story"):
+        out.append(f"  - **Story:** {f['story']}")
+    if f.get("what"):
+        out.append(f"  - **Technical Context:** {f['what']}")
+    if f.get("why"):
+        out.append(f"  - Impact: {f['why']}")
+    all_locs: list[str] = []
+    seen_locs: set[str] = set()
+    for loc_tok in _split_file_loc_list(f.get("location") or "") + title_locs:
+        if loc_tok.lower() not in seen_locs:
+            all_locs.append(loc_tok)
+            seen_locs.add(loc_tok.lower())
+    if all_locs:
+        out.append("  - **Files:** " + ", ".join(f"`{loc_tok}`" for loc_tok in all_locs))
+    if f.get("verify"):
+        out.append(f"  - **Verify:** {f['verify']}")
+    if f.get("guardrails"):
+        out.append(f"  - **Guardrails:** {f['guardrails']}")
+    if status == "done":
+        comp_sum = (f.get("fixed_note") or "").strip() or f"Fixed {clean_title} in audit loop"
+        comp_sum = " ".join(comp_sum.split())
+        out.append(f"  - **Completed:** {comp_sum}{stamp}")
+    elif status == "blocked":
+        blk = " ".join((f.get("blocked_note") or "Needs manual resolution from audit loop").split())
+        out.append(f"  - **Blocked:** {blk}")
+        out.append("    - **To resolve:** Review the finding in docs/audits, apply the fix, and re-run verification.")
+    return out
+
+
+def sync_audit_loop_findings_to_roadmap(
+    roadmap_path: Path,
+    findings: list[dict],
+    *,
+    rel_file: str = "",
+    include_open: bool = False,
+) -> dict:
+    """Record audit-loop fixed bugs as Done (- [x]) and final unfixed survivors as To Do/Blocked in ROADMAP.md."""
+    resolved_rm = roadmap_path.resolve()
+    if not resolved_rm.exists():
+        return {"fixed": [], "open": [], "committed": False}
+    repo_root = resolved_rm.parent
+    today = datetime.date.today().isoformat()
+    head_sha = _git_output(repo_root, ["rev-parse", "--short", "HEAD"]).strip() if is_git_repo(repo_root) else ""
+
+    with roadmap_lock(resolved_rm):
+        items = parse_roadmap(resolved_rm)
+        existing_titles = [
+            re.sub(r"\s*\(\d{4}-\d{2}-\d{2}(?:,\s*[0-9a-f]{7,40})?\)\s*$", "", _clean_display_title(it.title)[0]).strip().lower()
+            for it in items if it.title
+        ]
+        selected: list[tuple[dict, str]] = []
+        for f in findings:
+            is_fixed = bool(f.get("done"))
+            if not is_fixed and not include_open:
+                continue
+            ct = _clean_display_title(str(f.get("title") or ""))[0].strip().lower()
+            if not ct or any(ct == et or ct in et or et in ct for et in existing_titles):
+                continue
+            existing_titles.append(ct)
+            st = "done" if is_fixed else ("blocked" if f.get("blocked_note") else "todo")
+            selected.append((f, st))
+
+        if not selected:
+            return {"fixed": [], "open": [], "committed": False}
+
+        prefix, max_num, pad = _next_audit_ticket_prefix_and_num(items, repo_root)
+        date_tag = f" [Audit Loop {today}]"
+        new_lines_block: list[str] = []
+        fixed_ids: list[str] = []
+        open_ids: list[str] = []
+
+        for f, st in selected:
+            max_num += 1
+            nid = f"{prefix}-{max_num:0{pad}d}"
+            if st == "done":
+                fixed_ids.append(nid)
+                record_completion_time(resolved_rm, nid)
+            else:
+                open_ids.append(nid)
+            new_lines_block.extend(
+                _format_audit_ticket_lines(f, nid, status=st, date_tag=date_tag, today=today, fallback_sha=head_sha)
+            )
+
+        lines = resolved_rm.read_text(encoding="utf-8").splitlines()
+        epic_header = f"### [Epic] Audit Loop Remediation ({today})"
+        existing_epic_idx = next((idx for idx, ln in enumerate(lines) if ln.strip() == epic_header), None)
+        if existing_epic_idx is not None:
+            insert_at = existing_epic_idx + 1
+            while insert_at < len(lines) and not re.match(r"^#{2,3}\s+", lines[insert_at].strip()):
+                insert_at += 1
+            lines[insert_at:insert_at] = new_lines_block
+        else:
+            block = [f"\n{epic_header}" + (f" ({rel_file})" if rel_file else "")] + new_lines_block
+            _insert_block_before_heading(lines, block, r"^##\s+(Later|Shipped)\b")
+
+        write_text_atomic(resolved_rm, "\n".join(lines) + "\n")
+
+        committed = False
+        if is_git_repo(repo_root):
+            try:
+                rel_rm = resolved_rm.relative_to(repo_root).as_posix()
+            except ValueError:
+                rel_rm = resolved_rm.name
+            ls_chk = subprocess.run(
+                ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", "--", rel_rm],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if ls_chk.returncode == 0:
+                c_res = subprocess.run(
+                    ["git", "-C", str(repo_root), "commit", "-o", "-m", f"chore(roadmap): record audit loop findings ({len(fixed_ids)} fixed, {len(open_ids)} open)", "--", rel_rm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                committed = c_res.returncode == 0
+
+    return {"fixed": fixed_ids, "open": open_ids, "committed": committed}
+
+
+def import_audit_findings_to_roadmap(
+    roadmap_path: Path,
+    finding_nums: list[int],
+    rel_file: str | None = None,
+) -> list[str]:
+    latest = parse_latest_audit(roadmap_path, rel_file=rel_file)
+    if not latest.get("exists"):
+        return []
+    wanted = {int(n) for n in finding_nums}
+    items = parse_roadmap(roadmap_path)
+    existing_titles = [_clean_display_title(it.title)[0].strip().lower() for it in items if it.title]
+    selected = []
+    for f in latest["findings"]:
+        if int(f["num"]) not in wanted or f.get("done"):
+            continue
+        clean_f = _clean_display_title(re.sub(r"^\s*~~|~~\s*$", "", str(f.get("title") or "")))[0].strip().lower()
+        if not clean_f or any(clean_f in et for et in existing_titles):
+            continue
+        selected.append(f)
+    if not selected:
+        return []
+    prefix, max_num, pad = _next_audit_ticket_prefix_and_num(items, roadmap_path.resolve().parent)
     new_ids: list[str] = []
     m_date = re.search(r"audit-(\d{4}-\d{2}-\d{2}(?:-\d+)?)\.md$", str(latest.get("file", "")), re.IGNORECASE)
     audit_date_tag = f" [Audit {m_date.group(1)}]" if m_date else f" [Audit {datetime.date.today().isoformat()}]"
@@ -786,12 +1909,26 @@ def import_audit_findings_to_roadmap(
             max_num += 1
             nid = f"{prefix}-{max_num:0{pad}d}"
             new_ids.append(nid)
-            loc = f" (`{f['location']}`)" if f.get("location") else ""
-            out.append(f"- [ ] `{nid}` [{f['sev']} {f['category']}]{audit_date_tag} {f['title']}{loc}")
+            clean_title, title_locs = _clean_display_title(f["title"])
+            out.append(f"- [ ] `{nid}` [{f['sev']} {f['category']}]{audit_date_tag} {clean_title}")
+            if f.get("story"):
+                out.append(f"  - **Story:** {f['story']}")
             if f.get("what"):
-                out.append(f"  - {f['what']}")
+                out.append(f"  - **Technical Context:** {f['what']}")
             if f.get("why"):
                 out.append(f"  - Impact: {f['why']}")
+            all_locs: list[str] = []
+            seen_locs: set[str] = set()
+            for loc_tok in _split_file_loc_list(f.get("location") or "") + title_locs:
+                if loc_tok.lower() not in seen_locs:
+                    all_locs.append(loc_tok)
+                    seen_locs.add(loc_tok.lower())
+            if all_locs:
+                out.append("  - **Files:** " + ", ".join(f"`{loc_tok}`" for loc_tok in all_locs))
+            if f.get("verify"):
+                out.append(f"  - **Verify:** {f['verify']}")
+            if f.get("guardrails"):
+                out.append(f"  - **Guardrails:** {f['guardrails']}")
         return out
 
     if now_selected:
@@ -807,6 +1944,213 @@ def import_audit_findings_to_roadmap(
     return new_ids
 
 
+def _resolve_default_branch(repo_root: Path) -> str | None:
+    if not is_git_repo(repo_root):
+        return None
+    sym = _git_output(repo_root, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).strip()
+    if sym.startswith("origin/"):
+        cand = sym[len("origin/"):].strip()
+        if cand:
+            chk = subprocess.run(
+                ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{cand}"],
+                check=False,
+            )
+            if chk.returncode == 0:
+                return cand
+    for cand in ("main", "master"):
+        chk = subprocess.run(
+            ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{cand}"],
+            check=False,
+        )
+        if chk.returncode == 0:
+            return cand
+    return None
+
+
+def get_audit_branch_status(roadmap_path: Path) -> dict:
+    """Inspect the latest local audit/run-* branch relative to the default branch."""
+    repo_root = roadmap_path.resolve().parent
+    empty = {
+        "exists": False,
+        "branch": "",
+        "default_branch": "",
+        "ahead": 0,
+        "dirty": False,
+        "has_origin": False,
+    }
+    if not is_git_repo(repo_root):
+        return empty
+    default_branch = _resolve_default_branch(repo_root) or "main"
+    cur_branch = _git_output(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+    audit_branch = ""
+    if cur_branch.startswith("audit/run-"):
+        audit_branch = cur_branch
+    else:
+        listed = _git_output(
+            repo_root,
+            ["branch", "--list", "audit/run-*", "--sort=-committerdate", "--format=%(refname:short)"],
+        ).splitlines()
+        for ln in listed:
+            b = ln.strip()
+            if b.startswith("audit/run-"):
+                audit_branch = b
+                break
+    if not audit_branch:
+        return empty
+    ahead_raw = _git_output(repo_root, ["rev-list", "--count", f"{default_branch}..{audit_branch}"]).strip()
+    try:
+        ahead = int(ahead_raw)
+    except ValueError:
+        ahead = 0
+    dirty = False
+    if cur_branch == audit_branch:
+        dirty = bool(_git_output(repo_root, ["status", "--porcelain"]).strip())
+    has_origin = subprocess.run(
+        ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+    return {
+        "exists": True,
+        "branch": audit_branch,
+        "default_branch": default_branch,
+        "ahead": ahead,
+        "dirty": dirty,
+        "has_origin": has_origin,
+    }
+
+
+def merge_and_push_audit_branch(
+    roadmap_path: Path,
+    branch: str | None = None,
+    *,
+    push: bool = True,
+) -> dict:
+    """Merge an audit/run-* branch into the default branch, optionally push to origin, and delete the audit branch."""
+    repo_root = roadmap_path.resolve().parent
+    if not is_git_repo(repo_root):
+        return {"ok": False, "error": "Not a git repository."}
+    st = get_audit_branch_status(roadmap_path)
+    target_branch = (branch or st.get("branch") or "").strip()
+    if not target_branch or not target_branch.startswith("audit/run-"):
+        return {"ok": False, "error": "No audit/run-* branch found to merge."}
+    if subprocess.run(
+        ["git", "-C", str(repo_root), "show-ref", "--verify", "--quiet", f"refs/heads/{target_branch}"],
+        check=False,
+    ).returncode != 0:
+        return {"ok": False, "error": f"Audit branch '{target_branch}' does not exist."}
+
+    default_branch = _resolve_default_branch(repo_root)
+    if not default_branch:
+        return {"ok": False, "error": "Could not determine default branch (main/master)."}
+    if target_branch == default_branch:
+        return {"ok": False, "error": "Audit branch cannot be the default branch."}
+
+    # Leftover audit artifacts are saved, but never the tool's own runtime state: roadmap_lock below
+    # creates .roadmap/merge.lock in the repository, and on Windows that locked file can't be read.
+    not_runtime_state = ["--", ".", ":(exclude).roadmap"]
+    with roadmap_lock(roadmap_path):
+        cur_branch = _git_output(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+        if cur_branch == target_branch and _git_output(repo_root, ["status", "--porcelain", *not_runtime_state]).strip():
+            subprocess.run(
+                ["git", "-C", str(repo_root), "add", "-A", *not_runtime_state],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            c_res = subprocess.run(
+                ["git", "-C", str(repo_root), "commit", "-m", f"chore(audit): save audit artifacts from {target_branch}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if c_res.returncode != 0:
+                err = (c_res.stderr or c_res.stdout or "git commit failed").strip()
+                return {"ok": False, "error": f"Could not commit remaining changes on {target_branch}: {err}"}
+
+        co_res = subprocess.run(
+            ["git", "-C", str(repo_root), "checkout", default_branch],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if co_res.returncode != 0:
+            err = (co_res.stderr or co_res.stdout or "git checkout failed").strip()
+            return {"ok": False, "error": f"Could not switch to {default_branch}: {err}"}
+
+        m_res = subprocess.run(
+            ["git", "-C", str(repo_root), "merge", "--no-ff", target_branch, "-m", f"merge(audit): integrate {target_branch}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if m_res.returncode != 0:
+            subprocess.run(["git", "-C", str(repo_root), "merge", "--abort"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.run(["git", "-C", str(repo_root), "checkout", target_branch], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            err = (m_res.stderr or m_res.stdout or "merge conflict").strip()
+            return {"ok": False, "error": f"Merge conflict integrating {target_branch} into {default_branch} (aborted): {err}"}
+
+        pushed = False
+        push_note = ""
+        has_origin = subprocess.run(
+            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode == 0
+        if push and has_origin:
+            try:
+                p_res = subprocess.run(
+                    ["git", "-C", str(repo_root), "push", "origin", default_branch],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if p_res.returncode == 0:
+                    pushed = True
+                    push_note = f" and pushed to origin/{default_branch}"
+                else:
+                    p_err = (p_res.stderr or p_res.stdout or "git push failed").strip()
+                    return {
+                        "ok": False,
+                        "merged": True,
+                        "pushed": False,
+                        "branch": target_branch,
+                        "default_branch": default_branch,
+                        "error": f"Merged {target_branch} into {default_branch}, but push failed: {p_err}",
+                    }
+            except subprocess.TimeoutExpired:
+                return {
+                    "ok": False,
+                    "merged": True,
+                    "pushed": False,
+                    "branch": target_branch,
+                    "default_branch": default_branch,
+                    "error": f"Merged {target_branch} into {default_branch}, but git push timed out.",
+                }
+        elif push and not has_origin:
+            push_note = " (no origin remote configured)"
+
+        subprocess.run(
+            ["git", "-C", str(repo_root), "branch", "-d", target_branch],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return {
+            "ok": True,
+            "merged": True,
+            "pushed": pushed,
+            "branch": target_branch,
+            "default_branch": default_branch,
+            "message": f"Merged {target_branch} into {default_branch}{push_note}.",
+        }
+
+
 def run_audit_task(
     roadmap_path: Path,
     *,
@@ -815,82 +2159,124 @@ def run_audit_task(
     scope: list[str] | None = None,
     depth: str | None = None,
     focus: str = "",
+    mode: str = "readonly",
+    max_passes: int | None = None,
+    auto_merge_push: bool = False,
 ) -> int:
     cfg = load_config(roadmap_path)
     acfg = effective_audit_config(cfg)
+    norm_mode = _normalize_audit_mode(mode)
+    total_passes = _clamp_audit_max_passes(max_passes, norm_mode)
     chosen_cli = (cli or acfg["cli"] or "").strip().lower()
     chosen_model = _sanitize_model_id(model if model is not None else acfg["model"])
-    chosen_scope = scope if scope else acfg["scope"]
-    chosen_depth = depth if depth in ("quick", "deep") else acfg["depth"]
+    if norm_mode == "bug-loop":
+        chosen_scope = ["bugs"]
+        chosen_depth = "deep"
+    elif norm_mode == "loop":
+        chosen_scope = ["bugs", "refactor"]
+        chosen_depth = depth if depth in ("quick", "deep") else acfg["depth"]
+    else:
+        chosen_scope = scope if scope else acfg["scope"]
+        chosen_depth = depth if depth in ("quick", "deep") else acfg["depth"]
 
     rdir = runs_dir_for(roadmap_path)
     rdir.mkdir(parents=True, exist_ok=True)
     log_path = audit_log_path_for(roadmap_path)
     ap = audit_active_path_for(roadmap_path)
     repo_root = roadmap_path.resolve().parent
-
-    prompt = build_audit_prompt(roadmap_path, chosen_scope, chosen_depth, focus)
-    _cmd_fn = resolve_override("command_for_cli", command_for_cli)
-    resolved = (
-        _cmd_fn(chosen_cli, prompt, model=chosen_model)
-        if chosen_model
-        else _cmd_fn(chosen_cli, prompt)
-    )
     _ensure_safe_target(log_path, rdir)
-    if not resolved:
-        with open(log_path, "ab") as lf:
-            lf.write(f"\n=== Audit CLI '{chosen_cli}' unavailable ===\n".encode("utf-8"))
-        return 1
 
-    actual_cli, cmd = resolved
-    info = {
-        "pid": os.getpid(),
-        "cli": actual_cli,
-        "model": chosen_model,
-        "scope": chosen_scope,
-        "depth": chosen_depth,
-        "focus": focus.strip(),
-        "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    write_text_atomic(ap, json.dumps(info, indent=2) + "\n", allowed_root=rdir)
+    _cmd_fn = resolve_override("command_for_cli", command_for_cli)
+    audit_branch = _ensure_audit_loop_branch(repo_root) if norm_mode in ("bug-loop", "loop") else None
+    started_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    seen_sigs: set[tuple[tuple[str, str, str], ...]] = set()
+    prev_pass_md: Path | None = None
+
     try:
         with open(log_path, "ab") as lf:
             model_tag = f" · {chosen_model}" if chosen_model else ""
-            lf.write(f"=== Running Audit ({actual_cli}{model_tag} · {chosen_depth} · {', '.join(chosen_scope)}) ===\n".encode("utf-8"))
-            lf.flush()
-            env = os.environ.copy()
-            env["PYTHONUNBUFFERED"] = "1"
-            env["NO_COLOR"] = "1"
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(repo_root),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                env=env,
-                bufsize=1,
-            )
-            assert proc.stdout is not None
-            delta_buf: list[str] = []
-            for raw_line in proc.stdout:
-                decoded = raw_line.decode("utf-8", errors="replace")
-                for formatted in _format_stream_line(actual_cli, decoded, delta_buf):
-                    lf.write((formatted + "\n").encode("utf-8"))
+            if norm_mode != "readonly":
+                br_tag = f" · branch {audit_branch}" if audit_branch else ""
+                lf.write(f"=== Starting Audit Loop ({norm_mode} · max {total_passes} passes{br_tag}) ===\n".encode("utf-8"))
+                lf.flush()
+
+            last_rc = 0
+            for pass_num in range(1, total_passes + 1):
+                prompt = build_audit_prompt(
+                    roadmap_path,
+                    chosen_scope,
+                    chosen_depth,
+                    focus,
+                    mode=norm_mode,
+                    pass_num=pass_num,
+                    max_passes=total_passes,
+                    audit_branch=audit_branch,
+                )
+                resolved = (
+                    _cmd_fn(chosen_cli, prompt, model=chosen_model)
+                    if chosen_model
+                    else _cmd_fn(chosen_cli, prompt)
+                )
+                if not resolved:
+                    lf.write(f"\n=== Audit CLI '{chosen_cli}' unavailable ===\n".encode("utf-8"))
                     lf.flush()
-            if delta_buf:
-                rem = "".join(delta_buf).strip()
-                if rem:
-                    lf.write((rem + "\n").encode("utf-8"))
+                    return 1
+
+                actual_cli, cmd = resolved
+                info = {
+                    "pid": os.getpid(),
+                    "cli": actual_cli,
+                    "model": chosen_model,
+                    "scope": chosen_scope,
+                    "depth": chosen_depth,
+                    "mode": norm_mode,
+                    "pass_num": pass_num,
+                    "max_passes": total_passes,
+                    "branch": audit_branch or "",
+                    "focus": focus.strip(),
+                    "started_at": started_at,
+                }
+                write_text_atomic(ap, json.dumps(info, indent=2) + "\n", allowed_root=rdir)
+
+                if norm_mode == "readonly":
+                    lf.write(f"=== Running Audit ({actual_cli}{model_tag} · {chosen_depth} · {', '.join(chosen_scope)}) ===\n".encode("utf-8"))
+                else:
+                    lf.write(f"\n=== Loop Pass {pass_num}/{total_passes} ({norm_mode} · {actual_cli}{model_tag} · {chosen_depth} · {', '.join(chosen_scope)}) ===\n".encode("utf-8"))
+                lf.flush()
+
+                env = os.environ.copy()
+                env["PYTHONUNBUFFERED"] = "1"
+                env["NO_COLOR"] = "1"
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(repo_root),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                )
+                assert proc.stdout is not None
+                hb_sec = float(cfg.get("heartbeat_sec", 30.0) or 30.0)
+                rc = _stream_process_output(
+                    proc,
+                    actual_cli,
+                    lf,
+                    stage_label=f"Audit Pass {pass_num}/{total_passes}: {actual_cli}",
+                    heartbeat_sec=hb_sec,
+                )
+                last_rc = rc
+                if rc != 0:
+                    lf.write(f"\n=== Audit failed on pass {pass_num} (exit {rc}) ===\n".encode("utf-8"))
                     lf.flush()
-            rc = proc.wait()
-            if rc == 0:
+                    return rc
+
                 latest_md = latest_audit_md_path(roadmap_path)
                 renderer = _audit_renderer_path()
                 if latest_md and renderer.exists():
                     render_cmd = [sys.executable, "-B", str(renderer), str(latest_md)]
-                    prev_md = previous_audit_md_path(roadmap_path, exclude=latest_md)
-                    if prev_md:
-                        render_cmd.extend(["--compare", str(prev_md)])
+                    compare_md = prev_pass_md if (norm_mode != "readonly" and prev_pass_md and prev_pass_md != latest_md) else previous_audit_md_path(roadmap_path, exclude=latest_md)
+                    if compare_md:
+                        render_cmd.extend(["--compare", str(compare_md)])
                     subprocess.run(
                         render_cmd,
                         cwd=str(repo_root),
@@ -898,11 +2284,67 @@ def run_audit_task(
                         stderr=subprocess.DEVNULL,
                         check=False,
                     )
-                lf.write(f"\n=== Audit complete ({latest_md.name if latest_md else 'done'}) ===\n".encode("utf-8"))
-            else:
-                lf.write(f"\n=== Audit failed (exit {rc}) ===\n".encode("utf-8"))
-            lf.flush()
-            return rc
+
+                if norm_mode == "readonly":
+                    lf.write(f"\n=== Audit complete ({latest_md.name if latest_md else 'done'}) ===\n".encode("utf-8"))
+                    lf.flush()
+                    return 0
+
+                # Evaluate convergence / stagnation / cycle guard for loop modes
+                parsed = parse_audit_markdown_file(latest_md, repo_root) if latest_md else {"findings": []}
+                findings = parsed.get("findings") or []
+                total_f = len(findings)
+                fixed_f = sum(1 for f in findings if f.get("done"))
+                open_f = total_f - fixed_f
+                lf.write(
+                    f"=== Pass {pass_num}/{total_passes} summary: {total_f} found, {fixed_f} fixed, {open_f} open ({latest_md.name if latest_md else 'no file'}) ===\n".encode("utf-8")
+                )
+                lf.flush()
+                prev_pass_md = latest_md
+
+                if total_f == 0:
+                    lf.write(f"\n=== Converged clean on pass {pass_num}/{total_passes} (0 surviving findings) ===\n".encode("utf-8"))
+                    lf.flush()
+                    if auto_merge_push and audit_branch:
+                        res_mp = merge_and_push_audit_branch(roadmap_path, branch=audit_branch, push=True)
+                        if res_mp.get("ok"):
+                            lf.write(f"=== Auto-merge & push: {res_mp.get('message')} ===\n".encode("utf-8"))
+                        else:
+                            lf.write(f"=== Auto-merge & push skipped/failed: {res_mp.get('error')} ===\n".encode("utf-8"))
+                        lf.flush()
+                    return 0
+
+                pass_sig = _audit_finding_signature(findings, only_open=False)
+                is_cycle = pass_sig in seen_sigs
+                is_stopping = is_cycle or (fixed_f == 0) or (pass_num == total_passes)
+                seen_sigs.add(pass_sig)
+                sync_res = sync_audit_loop_findings_to_roadmap(
+                    roadmap_path,
+                    findings,
+                    rel_file=parsed.get("file", ""),
+                    include_open=is_stopping,
+                )
+                if sync_res["fixed"] or sync_res["open"]:
+                    lf.write(
+                        f"=== Synced audit loop tickets to ROADMAP.md ({len(sync_res['fixed'])} done, {len(sync_res['open'])} open) ===\n".encode("utf-8")
+                    )
+                    lf.flush()
+
+                if is_cycle:
+                    lf.write(f"\n=== Stopped on cycle guard (pass {pass_num} repeated an earlier finding set) ===\n".encode("utf-8"))
+                    lf.flush()
+                    return 0
+
+                if fixed_f == 0:
+                    lf.write(f"\n=== Stopped on stagnation (pass {pass_num} landed 0 fixes; {open_f} remaining) ===\n".encode("utf-8"))
+                    lf.flush()
+                    return 0
+
+                if pass_num == total_passes:
+                    lf.write(f"\n=== Audit loop reached pass cap ({total_passes}/{total_passes}) ===\n".encode("utf-8"))
+                    lf.flush()
+                    return 0
+            return last_rc
     finally:
         if ap.exists() and not ap.is_symlink():
             try:
@@ -921,6 +2363,9 @@ def spawn_audit_task(
     scope: list[str] | None = None,
     depth: str | None = None,
     focus: str = "",
+    mode: str = "readonly",
+    max_passes: int | None = None,
+    auto_merge_push: bool = False,
 ) -> dict | None:
     running = active_audit_info(roadmap_path)
     if running:
@@ -930,16 +2375,26 @@ def spawn_audit_task(
     chosen_cli = (cli or acfg["cli"] or "").strip().lower()
     if not chosen_cli or chosen_cli == "none":
         return None
+    norm_mode = _normalize_audit_mode(mode)
+    total_passes = _clamp_audit_max_passes(max_passes, norm_mode)
     chosen_model = _sanitize_model_id(model if model is not None else acfg["model"])
-    chosen_scope = scope if scope else acfg["scope"]
-    chosen_depth = depth if depth in ("quick", "deep") else acfg["depth"]
+    if norm_mode == "bug-loop":
+        chosen_scope = ["bugs"]
+        chosen_depth = "deep"
+    elif norm_mode == "loop":
+        chosen_scope = ["bugs", "refactor"]
+        chosen_depth = depth if depth in ("quick", "deep") else acfg["depth"]
+    else:
+        chosen_scope = scope if scope else acfg["scope"]
+        chosen_depth = depth if depth in ("quick", "deep") else acfg["depth"]
 
     rdir = runs_dir_for(roadmap_path)
     rdir.mkdir(parents=True, exist_ok=True)
     log_path = audit_log_path_for(roadmap_path)
     _ensure_safe_target(log_path, rdir)
+    mode_lbl = f"{norm_mode} (max {total_passes})" if norm_mode != "readonly" else "readonly"
     with open(log_path, "wb") as lf:
-        lf.write(f"=== Starting Standalone Audit ({chosen_cli} · {chosen_depth} · {', '.join(chosen_scope)}) ===\n".encode("utf-8"))
+        lf.write(f"=== Starting Audit ({mode_lbl} · {chosen_cli} · {chosen_depth} · {', '.join(chosen_scope)}) ===\n".encode("utf-8"))
 
     cmd = [
         sys.executable,
@@ -950,11 +2405,15 @@ def spawn_audit_task(
         "--cli", chosen_cli,
         "--depth", chosen_depth,
         "--scope", ",".join(chosen_scope),
+        "--mode", norm_mode,
+        "--max-passes", str(total_passes),
     ]
     if chosen_model:
         cmd.extend(["--model", chosen_model])
     if focus.strip():
         cmd.extend(["--focus", focus.strip()])
+    if auto_merge_push and norm_mode != "readonly":
+        cmd.append("--auto-merge-push")
     proc = subprocess.Popen(
         cmd,
         cwd=str(roadmap_path.resolve().parent),
@@ -969,6 +2428,9 @@ def spawn_audit_task(
         "model": chosen_model,
         "scope": chosen_scope,
         "depth": chosen_depth,
+        "mode": norm_mode,
+        "pass_num": 1,
+        "max_passes": total_passes,
         "focus": focus.strip(),
         "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
