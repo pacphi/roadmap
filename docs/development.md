@@ -105,6 +105,26 @@ Each workflow ends with a gate job, **CI result** and **Agent lifecycle result**
 
 Dependabot (`.github/dependabot.yml`) keeps the GitHub Actions, the Playwright toolchain and the Python dev tools up to date. It does not update the runtime pins in `.python-version` and `.nvmrc`; see the version policy below.
 
+## Syncing with upstream
+
+This repository is a fork of [dgdev25/roadmap](https://github.com/dgdev25/roadmap). The fork keeps upstream's code as it is. Its only differences are its CI changes (macOS coverage, the gate jobs, the retry workflow, and this sync workflow) and the CI rule in AGENTS.md.
+
+`.github/workflows/upstream-sync.yml` runs every Monday at 04:43 UTC, and on demand. If upstream has commits that `main` lacks, it merges them into the `upstream-sync` branch and opens a pull request, or refreshes the one already open. It then starts CI and Agent CLI lifecycle on that branch. If the merge conflicts, the branch is upstream as-is, and the pull request asks for the conflicts to be resolved by hand. When there is nothing new, the job changes nothing.
+
+- **Review:** check the changes against the hard rules in AGENTS.md before merging.
+- **Land with "Create a merge commit"**, never squash or rebase. A merge commit keeps upstream's history, so the next sync starts from it. A squash would bring the same commits back as conflicts next time.
+- **Repository setting:** turn on "Allow GitHub Actions to create and approve pull requests" (Settings > Actions > General).
+- **Workflow files:** the built-in token cannot push changes to `.github/workflows`. If upstream changes them, the job fails with a message asking for an `UPSTREAM_SYNC_TOKEN` secret: a fine-grained token with Contents, Pull requests and Workflows write on this repository. With that secret, the push starts CI as usual.
+
+To sync by hand:
+
+```bash
+git remote add upstream https://github.com/dgdev25/roadmap.git
+git fetch upstream main
+git switch -c upstream-sync origin/main
+git merge --no-ff upstream/main
+```
+
 ## Version policy
 
 We support the three newest Python and Node.js release lines that are still in support (not end-of-life): currently Python 3.13, 3.14 and 3.15, and Node.js 22, 24 and 26. See [Supported versions](prerequisites.md#supported-versions) for where each minimum is enforced. Single-version jobs (lint, plugin validation) use the newest line from `.python-version` and `.nvmrc`.
