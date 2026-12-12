@@ -1,17 +1,17 @@
 name: macOS coverage plan
 
-# Decides how many macOS jobs a run asks for. CI and Agent CLI lifecycle call it.
+# Decides whether a run includes macOS jobs. CI and Agent CLI lifecycle call it.
 #
 # GitHub lets an account run only 5 macOS jobs at once, shared across all of its repositories, and
 # macOS arm64 capacity is often short. A job that waits too long is cancelled before any step runs
-# ("The job was not acquired by Runner of type hosted even after multiple attempts"). The full
-# matrix asks for 13 macOS jobs, so on a pull request most of them used to wait, and many timed out.
+# ("The job was not acquired by Runner of type hosted even after multiple attempts"), and GitHub then
+# shows the run as failed even though nothing in it failed. Even a 3-job macOS smoke run on pull
+# requests rarely got a runner, so pull requests carry no macOS jobs by default.
 #
-# - smoke: one macOS leg per CI suite, on the newest Python and Node lines (.python-version, .nvmrc),
-#   and no macOS agent lifecycle legs. Ubuntu and Windows still run every version.
-# - full: every macOS leg.
+# - off: no macOS jobs. Ubuntu and Windows still run every Python and Node version.
+# - full: every macOS job.
 #
-# With macos=auto (the default), pull requests and pushes to main get smoke, and a pull request
+# With macos=auto (the default), pull requests and pushes to main get off, and a pull request
 # labelled ci:macos-full gets full. Scheduled runs (CI nightly, agents weekly) and manual dispatch
 # get full. The label is read when the run starts, so after adding it you can re-run the workflow
 # instead of pushing again.
@@ -20,25 +20,18 @@ on:
   workflow_call:
     inputs:
       macos:
-        description: "auto, smoke or full"
+        description: "auto, off or full"
         type: string
         default: auto
     outputs:
       full:
-        description: "'true' when every macOS leg runs"
+        description: "'true' when the run includes every macOS job, 'false' when it has none"
         value: ${{ jobs.plan.outputs.full }}
-      python-exclude:
-        description: "JSON matrix exclude list for os x python jobs"
-        value: ${{ jobs.plan.outputs.python-exclude }}
-      node-exclude:
-        description: "JSON matrix exclude list for os x node jobs"
-        value: ${{ jobs.plan.outputs.node-exclude }}
-      agents-exclude:
-        description: "JSON matrix exclude list for os x agent jobs"
-        value: ${{ jobs.plan.outputs.agents-exclude }}
+      exclude:
+        description: "JSON matrix exclude list: [] for full, or one entry that drops macos-latest"
+        value: ${{ jobs.plan.outputs.exclude }}
 
 permissions:
-  contents: read
   pull-requests: read
 
 jobs:
@@ -48,17 +41,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       full: ${{ steps.plan.outputs.full }}
-      python-exclude: ${{ steps.plan.outputs.python-exclude }}
-      node-exclude: ${{ steps.plan.outputs.node-exclude }}
-      agents-exclude: ${{ steps.plan.outputs.agents-exclude }}
+      exclude: ${{ steps.plan.outputs.exclude }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: |
-            .python-version
-            .nvmrc
-          sparse-checkout-cone-mode: false
-      - name: Choose smoke or full macOS coverage
+      - name: Choose macOS coverage
         id: plan
         shell: bash
         env:
@@ -72,7 +57,7 @@ jobs:
           full=true
           case "$REQUESTED" in
             full) ;;
-            smoke) full=false ;;
+            off) full=false ;;
             auto|"")
               if [[ "$EVENT" == pull_request ]]; then
                 full=false
@@ -85,29 +70,15 @@ jobs:
                 full=false
               fi
               ;;
-            *) echo "::error::macos must be auto, smoke or full, not '$REQUESTED'"; exit 1 ;;
+            *) echo "::error::macos must be auto, off or full, not '$REQUESTED'"; exit 1 ;;
           esac
-          # The version policy (tests/test_version_policy.py) keeps each matrix at the three newest
-          # lines with the newest pinned in .python-version / .nvmrc, so the older two follow from it.
-          FULL="$full" python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-          import json, os, pathlib
-          full = os.environ["FULL"] == "true"
-          py = pathlib.Path(".python-version").read_text(encoding="utf-8").strip()
-          major, minor = (int(p) for p in py.split(".")[:2])
-          node = int(pathlib.Path(".nvmrc").read_text(encoding="utf-8").strip().lstrip("v").split(".")[0])
-          mac = "macos-latest"
-          older_py = [f"{major}.{minor - i}" for i in (1, 2)]
-          older_node = [str(node - 2 * i) for i in (1, 2)]
-          def excl(key, values):
-              return [] if full else [{"os": mac, key: v} for v in values]
-          print(f"full={str(full).lower()}")
-          print("python-exclude=" + json.dumps(excl("python", older_py)))
-          print("node-exclude=" + json.dumps(excl("node", older_node)))
-          print("agents-exclude=" + json.dumps([] if full else [{"os": mac}]))
-          EOF
+          if [[ "$full" == true ]]; then exclude='[]'; else exclude='[{"os":"macos-latest"}]'; fi
           {
-            echo "### macOS coverage: $([[ $full == true ]] && echo full || echo smoke)"
+            echo "full=$full"
+            echo "exclude=$exclude"
+          } | tee -a "$GITHUB_OUTPUT"
+          {
+            echo "### macOS coverage: $([[ $full == true ]] && echo full || echo off)"
             echo
-            echo "Event \`$EVENT\`, requested \`${REQUESTED:-auto}\`. Add the \`ci:macos-full\` label to a pull request, then re-run, for every macOS leg."
+            echo "Event \`$EVENT\`, requested \`${REQUESTED:-auto}\`. To run every macOS job on a pull request, add the \`ci:macos-full\` label and re-run."
           } >> "$GITHUB_STEP_SUMMARY"
-          cat "$GITHUB_OUTPUT"
