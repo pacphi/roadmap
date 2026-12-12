@@ -36,7 +36,7 @@ Run the bundled script located right beside this `WORKFLOW.md` (`scripts/roadmap
     - Park deferred tickets (`set <ID> parked`) or archive obsolete ones (`set <ID> archived`, hidden from the board UI while kept in `ROADMAP.md` for **Check Stale** history matching).
     - Failed, cancelled, or stopped tickets automatically resume from the last stage where they stopped (e.g. `tester` without re-running `planner`/`builder`); enable automatic failover to another installed CLI on stage failure via `python3 scripts/roadmap.py agents --auto-failover on ROADMAP.md` or the **Agents → Automation & Gates** toggle.
     - When running a scoping/design/ADR-only ticket, append follow-up implementation tickets directly into `ROADMAP.md` as Parked (`- [p]`) structured tickets with `[depends: ...]` instead of leaving them inside a design markdown file.
-    - Use the **Audit Repo** modal in the board UI for `Read-Only Audit`, `Bug-Fix Loop` (until 0 bugs remain), or `Sweep Loop` (isolated audit branch, with one-click **Merge & Push** and opt-in auto-merge when clean).
+    - Use the **Audit Repo** modal in the board UI for `Read-Only Audit`, `Bug-Fix Loop` (until 0 bugs remain), or `Sweep Loop` (isolated audit branch, with one-click **Merge & Push** and opt-in auto-merge when clean). Fixed loop bugs are automatically recorded in `ROADMAP.md` as Done (`- [x]`) under an Audit Loop epic, and any unfixed survivors are added when the loop stops so nothing is lost.
 
 **Format & dependency-order rules:**
 - If `ROADMAP.md` already exists in a custom format (e.g., Release / Epic / Jira IDs), preserve that structure when appending or ticking items. Only use the default `Now / Next / Later` template below when creating a fresh `ROADMAP.md`.

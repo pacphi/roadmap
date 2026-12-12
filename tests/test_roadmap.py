@@ -2269,6 +2269,21 @@ class AuditLoopTests(unittest.TestCase):
         self.assertTrue(branch.startswith("audit/run-"), f"Expected audit branch, got {branch}")
         log_txt = (roadmap.runs_dir_for(self.rm) / "AUDIT.log").read_text(encoding="utf-8")
         self.assertIn("Converged clean", log_txt)
+        items_after = roadmap.parse_roadmap(self.rm)
+        synced = [it for it in items_after if "Fix null check in parser" in it.title]
+        self.assertEqual(len(synced), 1)
+        self.assertEqual(synced[0].status, "done")
+        comp_sum, _, _ = roadmap._extract_completed_block(synced[0].details)
+        self.assertIn("added guard", comp_sum)
+        self.assertEqual(roadmap._extract_completed_sha(comp_sum), "abc1234")
+        # Running sync again with the same finding is idempotent (no duplicate tickets)
+        rm_text_before = self.rm.read_text(encoding="utf-8")
+        dup_res = audit_mod.sync_audit_loop_findings_to_roadmap(
+            self.rm,
+            [{"num": 1, "sev": "P1", "category": "Bug", "title": "Fix null check in parser", "done": True}],
+        )
+        self.assertEqual(dup_res["fixed"], [])
+        self.assertEqual(self.rm.read_text(encoding="utf-8"), rm_text_before)
 
     def test_bug_loop_stops_on_stagnation(self) -> None:
         import roadmap_pkg.audit as audit_mod
@@ -2308,6 +2323,10 @@ class AuditLoopTests(unittest.TestCase):
         self.assertEqual(calls, [1])
         log_txt = (roadmap.runs_dir_for(self.rm) / "AUDIT.log").read_text(encoding="utf-8")
         self.assertIn("Stopped on stagnation", log_txt)
+        items_after = roadmap.parse_roadmap(self.rm)
+        surviving = [it for it in items_after if "Unfixable external API bug" in it.title]
+        self.assertEqual(len(surviving), 1)
+        self.assertEqual(surviving[0].status, "todo")
 
     def test_merge_and_push_audit_branch_integrates_and_cleans_up(self) -> None:
         import roadmap_pkg.audit as audit_mod

@@ -46,6 +46,7 @@ from .storage import (
     _ensure_safe_target,
     _is_safe_contained_path,
     load_config,
+    record_completion_time,
     roadmap_lock,
     runs_dir_for,
     write_text_atomic,
@@ -267,13 +268,25 @@ def parse_audit_markdown_file(md_path: Path, repo_root: Path) -> dict:
                 "verify": "",
                 "guardrails": "",
                 "location": "",
+                "fixed_note": "",
+                "fix_sha": "",
+                "blocked_note": "",
             }
             continue
         if current_item is not None and s:
             if s.startswith("📍"):
                 current_item["location"] = s.lstrip("📍").strip()
             elif s.startswith("↳"):
-                pass
+                note = s.lstrip("↳").strip()
+                m_fix = re.match(r"^Fixed\s*:\s*(.+)$", note, re.IGNORECASE)
+                m_blk = re.match(r"^Blocked\s*:\s*(.+)$", note, re.IGNORECASE)
+                if m_fix:
+                    current_item["fixed_note"] = m_fix.group(1).strip()
+                    m_sha = re.search(r"\b([0-9a-f]{7,40})\b", current_item["fixed_note"], re.IGNORECASE)
+                    if m_sha:
+                        current_item["fix_sha"] = m_sha.group(1)
+                elif m_blk:
+                    current_item["blocked_note"] = m_blk.group(1).strip()
             elif re.match(r"^(?:\*\*)?Story:(?:\*\*)?\s*", s, re.IGNORECASE):
                 current_item["story"] = re.sub(r"^(?:\*\*)?Story:(?:\*\*)?\s*", "", s, flags=re.IGNORECASE).strip()
             elif re.match(r"^(?:\*\*)?Verify:(?:\*\*)?\s*", s, re.IGNORECASE):
@@ -1709,6 +1722,152 @@ def _insert_block_before_heading(lines: list[str], block_lines: list[str], headi
     lines[insert_idx:insert_idx] = block_lines + [""]
 
 
+def _next_audit_ticket_prefix_and_num(items: list[RoadmapItem], repo_root: Path) -> tuple[str, int, int]:
+    """Return (prefix, max_num, zero_pad) using the repo's dominant ticket ID pattern."""
+    default_prefix = derive_project_prefix(repo_root.name)
+    prefix_counts: dict[str, int] = {}
+    prefix_max: dict[str, int] = {}
+    for it in items:
+        m = re.match(r"^([A-Za-z]+)-(\d+)$", it.id)
+        if m:
+            p_key = m.group(1)
+            num_val = int(m.group(2))
+            prefix_counts[p_key] = prefix_counts.get(p_key, 0) + 1
+            prefix_max[p_key] = max(prefix_max.get(p_key, 0), num_val)
+    prefix = max(prefix_counts, key=lambda k: (prefix_counts[k], k == default_prefix)) if prefix_counts else default_prefix
+    max_num = prefix_max.get(prefix, 0)
+    pad = 2 if max_num < 100 else 3
+    return prefix, max_num, pad
+
+
+def _format_audit_ticket_lines(f: dict, nid: str, *, status: str, date_tag: str, today: str, fallback_sha: str) -> list[str]:
+    clean_title, title_locs = _clean_display_title(f["title"])
+    sha = (f.get("fix_sha") or fallback_sha or "").strip()
+    stamp = f" ({today}, {sha[:7]})" if sha else f" ({today})"
+    mark = "x" if status == "done" else ("!" if status == "blocked" else " ")
+    suffix = stamp if status == "done" else ""
+    out: list[str] = [f"- [{mark}] `{nid}` [{f['sev']} {f['category']}]{date_tag} {clean_title}{suffix}"]
+    if f.get("story"):
+        out.append(f"  - **Story:** {f['story']}")
+    if f.get("what"):
+        out.append(f"  - **Technical Context:** {f['what']}")
+    if f.get("why"):
+        out.append(f"  - Impact: {f['why']}")
+    all_locs: list[str] = []
+    seen_locs: set[str] = set()
+    for loc_tok in _split_file_loc_list(f.get("location") or "") + title_locs:
+        if loc_tok.lower() not in seen_locs:
+            all_locs.append(loc_tok)
+            seen_locs.add(loc_tok.lower())
+    if all_locs:
+        out.append("  - **Files:** " + ", ".join(f"`{loc_tok}`" for loc_tok in all_locs))
+    if f.get("verify"):
+        out.append(f"  - **Verify:** {f['verify']}")
+    if f.get("guardrails"):
+        out.append(f"  - **Guardrails:** {f['guardrails']}")
+    if status == "done":
+        comp_sum = (f.get("fixed_note") or "").strip() or f"Fixed {clean_title} in audit loop"
+        comp_sum = " ".join(comp_sum.split())
+        out.append(f"  - **Completed:** {comp_sum}{stamp}")
+    elif status == "blocked":
+        blk = " ".join((f.get("blocked_note") or "Needs manual resolution from audit loop").split())
+        out.append(f"  - **Blocked:** {blk}")
+        out.append("    - **To resolve:** Review the finding in docs/audits, apply the fix, and re-run verification.")
+    return out
+
+
+def sync_audit_loop_findings_to_roadmap(
+    roadmap_path: Path,
+    findings: list[dict],
+    *,
+    rel_file: str = "",
+    include_open: bool = False,
+) -> dict:
+    """Record audit-loop fixed bugs as Done (- [x]) and final unfixed survivors as To Do/Blocked in ROADMAP.md."""
+    resolved_rm = roadmap_path.resolve()
+    if not resolved_rm.exists():
+        return {"fixed": [], "open": [], "committed": False}
+    repo_root = resolved_rm.parent
+    today = datetime.date.today().isoformat()
+    head_sha = _git_output(repo_root, ["rev-parse", "--short", "HEAD"]).strip() if is_git_repo(repo_root) else ""
+
+    with roadmap_lock(resolved_rm):
+        items = parse_roadmap(resolved_rm)
+        existing_titles = [
+            re.sub(r"\s*\(\d{4}-\d{2}-\d{2}(?:,\s*[0-9a-f]{7,40})?\)\s*$", "", _clean_display_title(it.title)[0]).strip().lower()
+            for it in items if it.title
+        ]
+        selected: list[tuple[dict, str]] = []
+        for f in findings:
+            is_fixed = bool(f.get("done"))
+            if not is_fixed and not include_open:
+                continue
+            ct = _clean_display_title(str(f.get("title") or ""))[0].strip().lower()
+            if not ct or any(ct == et or ct in et or et in ct for et in existing_titles):
+                continue
+            existing_titles.append(ct)
+            st = "done" if is_fixed else ("blocked" if f.get("blocked_note") else "todo")
+            selected.append((f, st))
+
+        if not selected:
+            return {"fixed": [], "open": [], "committed": False}
+
+        prefix, max_num, pad = _next_audit_ticket_prefix_and_num(items, repo_root)
+        date_tag = f" [Audit Loop {today}]"
+        new_lines_block: list[str] = []
+        fixed_ids: list[str] = []
+        open_ids: list[str] = []
+
+        for f, st in selected:
+            max_num += 1
+            nid = f"{prefix}-{max_num:0{pad}d}"
+            if st == "done":
+                fixed_ids.append(nid)
+                record_completion_time(resolved_rm, nid)
+            else:
+                open_ids.append(nid)
+            new_lines_block.extend(
+                _format_audit_ticket_lines(f, nid, status=st, date_tag=date_tag, today=today, fallback_sha=head_sha)
+            )
+
+        lines = resolved_rm.read_text(encoding="utf-8").splitlines()
+        epic_header = f"### [Epic] Audit Loop Remediation ({today})"
+        existing_epic_idx = next((idx for idx, ln in enumerate(lines) if ln.strip() == epic_header), None)
+        if existing_epic_idx is not None:
+            insert_at = existing_epic_idx + 1
+            while insert_at < len(lines) and not re.match(r"^#{2,3}\s+", lines[insert_at].strip()):
+                insert_at += 1
+            lines[insert_at:insert_at] = new_lines_block
+        else:
+            block = [f"\n{epic_header}" + (f" ({rel_file})" if rel_file else "")] + new_lines_block
+            _insert_block_before_heading(lines, block, r"^##\s+(Later|Shipped)\b")
+
+        write_text_atomic(resolved_rm, "\n".join(lines) + "\n")
+
+        committed = False
+        if is_git_repo(repo_root):
+            try:
+                rel_rm = resolved_rm.relative_to(repo_root).as_posix()
+            except ValueError:
+                rel_rm = resolved_rm.name
+            ls_chk = subprocess.run(
+                ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", "--", rel_rm],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if ls_chk.returncode == 0:
+                c_res = subprocess.run(
+                    ["git", "-C", str(repo_root), "commit", "-o", "-m", f"chore(roadmap): record audit loop findings ({len(fixed_ids)} fixed, {len(open_ids)} open)", "--", rel_rm],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                committed = c_res.returncode == 0
+
+    return {"fixed": fixed_ids, "open": open_ids, "committed": committed}
+
+
 def import_audit_findings_to_roadmap(
     roadmap_path: Path,
     finding_nums: list[int],
@@ -1726,20 +1885,7 @@ def import_audit_findings_to_roadmap(
     ]
     if not selected:
         return []
-    # Detect the repo's dominant ID prefix (falling back to project-derived initials like FC, MC) and highest numeric suffix
-    default_prefix = derive_project_prefix(roadmap_path.resolve().parent.name)
-    prefix_counts: dict[str, int] = {}
-    prefix_max: dict[str, int] = {}
-    for it in items:
-        m = re.match(r"^([A-Za-z]+)-(\d+)$", it.id)
-        if m:
-            p_key = m.group(1)
-            num_val = int(m.group(2))
-            prefix_counts[p_key] = prefix_counts.get(p_key, 0) + 1
-            prefix_max[p_key] = max(prefix_max.get(p_key, 0), num_val)
-    prefix = max(prefix_counts, key=lambda k: (prefix_counts[k], k == default_prefix)) if prefix_counts else default_prefix
-    max_num = prefix_max.get(prefix, 0)
-    pad = 2 if max_num < 100 else 3
+    prefix, max_num, pad = _next_audit_ticket_prefix_and_num(items, roadmap_path.resolve().parent)
     new_ids: list[str] = []
     m_date = re.search(r"audit-(\d{4}-\d{2}-\d{2}(?:-\d+)?)\.md$", str(latest.get("file", "")), re.IGNORECASE)
     audit_date_tag = f" [Audit {m_date.group(1)}]" if m_date else f" [Audit {datetime.date.today().isoformat()}]"
@@ -2158,11 +2304,25 @@ def run_audit_task(
                     return 0
 
                 pass_sig = _audit_finding_signature(findings, only_open=False)
-                if pass_sig in seen_sigs:
+                is_cycle = pass_sig in seen_sigs
+                is_stopping = is_cycle or (fixed_f == 0) or (pass_num == total_passes)
+                seen_sigs.add(pass_sig)
+                sync_res = sync_audit_loop_findings_to_roadmap(
+                    roadmap_path,
+                    findings,
+                    rel_file=parsed.get("file", ""),
+                    include_open=is_stopping,
+                )
+                if sync_res["fixed"] or sync_res["open"]:
+                    lf.write(
+                        f"=== Synced audit loop tickets to ROADMAP.md ({len(sync_res['fixed'])} done, {len(sync_res['open'])} open) ===\n".encode("utf-8")
+                    )
+                    lf.flush()
+
+                if is_cycle:
                     lf.write(f"\n=== Stopped on cycle guard (pass {pass_num} repeated an earlier finding set) ===\n".encode("utf-8"))
                     lf.flush()
                     return 0
-                seen_sigs.add(pass_sig)
 
                 if fixed_f == 0:
                     lf.write(f"\n=== Stopped on stagnation (pass {pass_num} landed 0 fixes; {open_f} remaining) ===\n".encode("utf-8"))
