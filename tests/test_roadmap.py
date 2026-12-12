@@ -1291,6 +1291,42 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(roadmap.list_audit_reports(rm), [])
         self.assertFalse(roadmap.parse_latest_audit(rm)["exists"])
 
+    def test_completed_audit_findings_strip_strikethrough_and_cannot_reimport(self) -> None:
+        rm = self.root / "COMP_AUDIT_ROADMAP.md"
+        rm.write_text("# Demo\n\n## Now\n- [ ] `CA-01` Initial item\n", encoding="utf-8")
+        aud_dir = self.root / "docs" / "audits"
+        aud_dir.mkdir(parents=True, exist_ok=True)
+        (aud_dir / "audit-2026-12-12.md").write_text(
+            "# Codebase Audit — 2026-12-12\n\n## Bugs\n\n"
+            "- [x] **[1] [P1] Bug** — ~~Custom-domain error responses collapse~~ **COMPLETED 2026-12-12**\n"
+            "      Fixes error mapping.\n"
+            "      ↳ Fixed: mapped explicit states (abcdef1)\n"
+            "      📍 src/account.ts:123\n\n"
+            "- [ ] **[2] [P2] Bug** — Open session bug\n"
+            "      Still needs fixing.\n"
+            "      📍 src/auth.ts:10\n",
+            encoding="utf-8",
+        )
+        parsed = roadmap.parse_latest_audit(rm)
+        self.assertEqual(len(parsed["findings"]), 2)
+        f_done, f_open = parsed["findings"]
+        self.assertTrue(f_done["done"])
+        self.assertEqual(f_done["title"], "Custom-domain error responses collapse")
+        self.assertFalse(f_open["done"])
+
+        # Completed audit findings must not be re-imported into ROADMAP.md
+        self.assertEqual(roadmap.import_audit_findings_to_roadmap(rm, [1]), [])
+        added = roadmap.import_audit_findings_to_roadmap(rm, [1, 2])
+        self.assertEqual(added, ["CA-02"])
+        rm_txt = rm.read_text(encoding="utf-8")
+        self.assertNotIn("Custom-domain error responses collapse", rm_txt)
+        self.assertIn("Open session bug", rm_txt)
+
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        self.assertIn("function isFindingSelectable(f)", tpl)
+        self.assertIn("return !f.done && !isFindingInRoadmap(f);", tpl)
+        self.assertIn("visibleAuditFindings().filter(isFindingSelectable)", tpl)
+
     def test_priority_sort_and_backlog_resequence(self) -> None:
         rm = self.root / "ROADMAP.md"
         rm.write_text(

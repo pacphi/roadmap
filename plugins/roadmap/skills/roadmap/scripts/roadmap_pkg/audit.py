@@ -204,11 +204,12 @@ def build_audit_prompt(
 
 _AUDIT_ITEM_RE = re.compile(
     r"^\s*-\s+\[(?P<done>[ xX])\]\s+"
-    r"(?:~~)?"
+    r"(?:~~\s*)?"
     r"\*\*\[(?P<num>\d+)\]\s+\[(?P<sev>P[0-3])\]\s+(?P<cat>[^*]+?)\*\*"
     r"\s*(?:—|--|-)\s*"
+    r"(?:~~\s*)?"
     r"(?P<title>.+?)"
-    r"(?:~~(?:\s+\*\*COMPLETED\s+(?P<completed>[^*]+)\*\*)?)?\s*$"
+    r"(?:\s*~~)?(?:\s+\*\*COMPLETED\s+(?P<completed>[^*]+)\*\*)?\s*$"
 )
 
 
@@ -1878,11 +1879,15 @@ def import_audit_findings_to_roadmap(
         return []
     wanted = {int(n) for n in finding_nums}
     items = parse_roadmap(roadmap_path)
-    existing_titles = [it.title for it in items if it.title]
-    selected = [
-        f for f in latest["findings"]
-        if int(f["num"]) in wanted and not any(f["title"] in t for t in existing_titles)
-    ]
+    existing_titles = [_clean_display_title(it.title)[0].strip().lower() for it in items if it.title]
+    selected = []
+    for f in latest["findings"]:
+        if int(f["num"]) not in wanted or f.get("done"):
+            continue
+        clean_f = _clean_display_title(re.sub(r"^\s*~~|~~\s*$", "", str(f.get("title") or "")))[0].strip().lower()
+        if not clean_f or any(clean_f in et for et in existing_titles):
+            continue
+        selected.append(f)
     if not selected:
         return []
     prefix, max_num, pad = _next_audit_ticket_prefix_and_num(items, roadmap_path.resolve().parent)

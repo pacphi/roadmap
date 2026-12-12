@@ -5309,21 +5309,26 @@ function switchAuditTab(tab) {
 }
 
 function isFindingInRoadmap(f) {
-  return auditImported.has(f.num) || ITEMS.some((it) => it.title && it.title.includes(f.title));
+  const cleanTitle = String(f.title || "").replace(/^\s*~~|~~\s*$/g, "").trim().toLowerCase();
+  return auditImported.has(f.num) || (cleanTitle && ITEMS.some((it) => it.title && it.title.toLowerCase().includes(cleanTitle)));
+}
+
+function isFindingSelectable(f) {
+  return !f.done && !isFindingInRoadmap(f);
 }
 
 function updateAuditSelectionUI() {
   for (const f of auditFindings) {
-    if (isFindingInRoadmap(f)) auditSelected.delete(f.num);
+    if (!isFindingSelectable(f)) auditSelected.delete(f.num);
   }
   const n = auditSelected.size;
-  const openCount = auditFindings.filter((f) => !f.done && !isFindingInRoadmap(f)).length;
+  const openCount = auditFindings.filter(isFindingSelectable).length;
   const btn = document.getElementById("aud-import-btn");
   const sum = document.getElementById("aud-sel-summary");
   const master = document.getElementById("aud-sel-all-cb");
   const masterLbl = document.getElementById("aud-sel-all-lbl");
   if (master) {
-    const selectableVis = visibleAuditFindings().filter((f) => !isFindingInRoadmap(f));
+    const selectableVis = visibleAuditFindings().filter(isFindingSelectable);
     const selVis = selectableVis.filter((f) => auditSelected.has(f.num)).length;
     master.disabled = selectableVis.length === 0;
     master.checked = selectableVis.length > 0 && selVis === selectableVis.length;
@@ -5334,7 +5339,7 @@ function updateAuditSelectionUI() {
   if (sum) {
     sum.textContent = n
       ? `${n} of ${openCount || auditFindings.length} finding${n === 1 ? "" : "s"} approved — imported items become Roadmap tickets.`
-      : (openCount ? `${openCount} open finding${openCount === 1 ? "" : "s"} ready for review. Check the issues you approve to fix.` : "Review findings and check the issues you approve to fix.");
+      : (openCount ? `${openCount} open finding${openCount === 1 ? "" : "s"} ready for review. Check the issues you approve to fix.` : "All findings in this audit are already completed or in Roadmap.");
   }
 }
 
@@ -5426,19 +5431,21 @@ function renderAuditFindings() {
   }
   wrap.innerHTML = rows.map((f) => {
     const inRoadmap = isFindingInRoadmap(f);
-    if (inRoadmap) auditSelected.delete(f.num);
-    const checked = !inRoadmap && auditSelected.has(f.num);
+    const selectable = isFindingSelectable(f);
+    if (!selectable) auditSelected.delete(f.num);
+    const checked = selectable && auditSelected.has(f.num);
     const isOpen = auditExpanded.has(f.num);
     const doneCls = f.done ? "is-done" : "";
-    const impCls = inRoadmap ? "is-imported" : "";
+    const impCls = !selectable ? "is-imported" : "";
     const selCls = checked ? "selected" : "";
     const openCls = isOpen ? "open" : "";
     const shortLoc = shortAuditLocation(f.location);
     const tldr = plainAuditTldr(f);
+    const disabledTitle = f.done ? "Already completed" : "Already added to Roadmap";
     return `
       <div class="audit-card sev-border-${esc(f.sev)} ${selCls} ${doneCls} ${impCls} ${openCls}" data-acard="${f.num}">
         <div class="audit-row-summary" data-atoggle="${f.num}">
-          <input type="checkbox" data-afid="${f.num}" aria-label="Approve finding #${f.num}: ${esc(f.title)}" ${checked ? "checked" : ""} ${inRoadmap ? 'disabled title="Already added to Roadmap"' : ""} />
+          <input type="checkbox" data-afid="${f.num}" aria-label="Approve finding #${f.num}: ${esc(f.title)}" ${checked ? "checked" : ""} ${!selectable ? `disabled title="${disabledTitle}"` : ""} />
           <span class="sev-badge sev-${esc(f.sev)}">${esc(f.sev)}</span>
           <span class="audit-cat-pill cat-${esc(String(f.category || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "other")}">${esc(f.category)}</span>
           <div class="audit-row-txt">
@@ -5458,7 +5465,9 @@ function renderAuditFindings() {
             <span style="font-size:11px;color:var(--ink-muted);">Finding #${f.num} · ${esc(f.sev)} ${esc(f.category)}</span>
             ${inRoadmap
               ? `<button type="button" class="btn" disabled title="Already added to Roadmap">✓ Already in Roadmap</button>`
-              : `<button type="button" class="btn" data-aimport-one="${f.num}">+ Add This to Roadmap</button>`}
+              : (f.done
+                ? `<button type="button" class="btn" disabled title="Already completed in audit run">✓ Completed</button>`
+                : `<button type="button" class="btn" data-aimport-one="${f.num}">+ Add This to Roadmap</button>`)}
           </div>
         </div>
       </div>
@@ -5826,17 +5835,17 @@ document.getElementById("aud-expand-all").onclick = () => {
   renderAuditFindings();
 };
 document.getElementById("aud-sel-open").onclick = () => {
-  auditSelected = new Set(visibleAuditFindings().filter((f) => !isFindingInRoadmap(f)).map((f) => f.num));
+  auditSelected = new Set(visibleAuditFindings().filter(isFindingSelectable).map((f) => f.num));
   renderAuditFindings();
 };
 document.getElementById("aud-sel-all-cb").onchange = (e) => {
-  const vis = visibleAuditFindings().filter((f) => !isFindingInRoadmap(f));
+  const vis = visibleAuditFindings().filter(isFindingSelectable);
   if (e.target.checked) vis.forEach((f) => auditSelected.add(f.num));
   else vis.forEach((f) => auditSelected.delete(f.num));
   renderAuditFindings();
 };
 document.getElementById("aud-sel-p01").onclick = () => {
-  auditSelected = new Set(auditFindings.filter((f) => !f.done && !isFindingInRoadmap(f) && (f.sev === "P0" || f.sev === "P1")).map((f) => f.num));
+  auditSelected = new Set(auditFindings.filter((f) => isFindingSelectable(f) && (f.sev === "P0" || f.sev === "P1")).map((f) => f.num));
   renderAuditFindings();
 };
 document.getElementById("aud-sel-none").onclick = () => { auditSelected.clear(); renderAuditFindings(); };
