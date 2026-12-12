@@ -838,8 +838,9 @@ class PlanApprovalGateTests(unittest.TestCase):
         tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         self.assertIn("async function pollBoardState(force = false)", tpl)
         self.assertIn("if (!force && (paused || activeId || agentsOpen || auditOpen || canvasDragging)) return;", tpl)
-        self.assertIn('await pollBoardState(true); openModal(it.id, d.started ? "agent" : undefined);', tpl)
-        self.assertIn('await pollBoardState(true); openModal(it.id, st === "done" ? "done" : undefined);', tpl)
+        self.assertIn('await pollBoardState(true); openModal(targetIt.id, d.started ? "agent" : undefined);', tpl)
+        self.assertIn('await pollBoardState(true);', tpl)
+        self.assertIn('openModal(it.id, st === "done" ? "done" : undefined);', tpl)
 
     def test_human_approval_uses_clear_question_format(self) -> None:
         plan_file = self.root / "PL-01-plan.md"
@@ -888,7 +889,8 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(rows_after[0]["blocked_resolve"], "")
 
         tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
-        self.assertIn('addAction("In Progress"', tpl)
+        self.assertIn('<option value="in_progress"', tpl)
+        self.assertIn('id="m-side-status"', tpl)
         self.assertIn('form.id = "m-block-form"', tpl)
 
     def test_ticket_comments_are_fed_back_to_all_agent_stages(self) -> None:
