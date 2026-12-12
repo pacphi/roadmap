@@ -19,6 +19,8 @@ import time
 import unittest
 from pathlib import Path
 
+from _support import commit_all, init_git_repo
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_DIR = REPO_ROOT / "plugins" / "roadmap" / "skills" / "roadmap"
 SCRIPT_PATH = SKILL_DIR / "scripts" / "roadmap.py"
@@ -836,8 +838,9 @@ class PlanApprovalGateTests(unittest.TestCase):
         tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
         self.assertIn("async function pollBoardState(force = false)", tpl)
         self.assertIn("if (!force && (paused || activeId || agentsOpen || auditOpen || canvasDragging)) return;", tpl)
-        self.assertIn('await pollBoardState(true); openModal(it.id, d.started ? "agent" : undefined);', tpl)
-        self.assertIn('await pollBoardState(true); openModal(it.id, st === "done" ? "done" : undefined);', tpl)
+        self.assertIn('await pollBoardState(true); openModal(targetIt.id, d.started ? "agent" : undefined);', tpl)
+        self.assertIn('await pollBoardState(true);', tpl)
+        self.assertIn('openModal(it.id, st === "done" ? "done" : undefined);', tpl)
 
     def test_human_approval_uses_clear_question_format(self) -> None:
         plan_file = self.root / "PL-01-plan.md"
@@ -886,7 +889,8 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(rows_after[0]["blocked_resolve"], "")
 
         tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
-        self.assertIn('addAction("In Progress"', tpl)
+        self.assertIn('<option value="in_progress"', tpl)
+        self.assertIn('id="m-side-status"', tpl)
         self.assertIn('form.id = "m-block-form"', tpl)
 
     def test_ticket_comments_are_fed_back_to_all_agent_stages(self) -> None:
@@ -1287,6 +1291,42 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(roadmap.list_audit_reports(rm), [])
         self.assertFalse(roadmap.parse_latest_audit(rm)["exists"])
 
+    def test_completed_audit_findings_strip_strikethrough_and_cannot_reimport(self) -> None:
+        rm = self.root / "COMP_AUDIT_ROADMAP.md"
+        rm.write_text("# Demo\n\n## Now\n- [ ] `CA-01` Initial item\n", encoding="utf-8")
+        aud_dir = self.root / "docs" / "audits"
+        aud_dir.mkdir(parents=True, exist_ok=True)
+        (aud_dir / "audit-2026-12-12.md").write_text(
+            "# Codebase Audit — 2026-12-12\n\n## Bugs\n\n"
+            "- [x] **[1] [P1] Bug** — ~~Custom-domain error responses collapse~~ **COMPLETED 2026-12-12**\n"
+            "      Fixes error mapping.\n"
+            "      ↳ Fixed: mapped explicit states (abcdef1)\n"
+            "      📍 src/account.ts:123\n\n"
+            "- [ ] **[2] [P2] Bug** — Open session bug\n"
+            "      Still needs fixing.\n"
+            "      📍 src/auth.ts:10\n",
+            encoding="utf-8",
+        )
+        parsed = roadmap.parse_latest_audit(rm)
+        self.assertEqual(len(parsed["findings"]), 2)
+        f_done, f_open = parsed["findings"]
+        self.assertTrue(f_done["done"])
+        self.assertEqual(f_done["title"], "Custom-domain error responses collapse")
+        self.assertFalse(f_open["done"])
+
+        # Completed audit findings must not be re-imported into ROADMAP.md
+        self.assertEqual(roadmap.import_audit_findings_to_roadmap(rm, [1]), [])
+        added = roadmap.import_audit_findings_to_roadmap(rm, [1, 2])
+        self.assertEqual(added, ["CA-02"])
+        rm_txt = rm.read_text(encoding="utf-8")
+        self.assertNotIn("Custom-domain error responses collapse", rm_txt)
+        self.assertIn("Open session bug", rm_txt)
+
+        tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
+        self.assertIn("function isFindingSelectable(f)", tpl)
+        self.assertIn("return !f.done && !isFindingInRoadmap(f);", tpl)
+        self.assertIn("visibleAuditFindings().filter(isFindingSelectable)", tpl)
+
     def test_priority_sort_and_backlog_resequence(self) -> None:
         rm = self.root / "ROADMAP.md"
         rm.write_text(
@@ -1337,6 +1377,356 @@ class PlanApprovalGateTests(unittest.TestCase):
         self.assertEqual(len(res_llm["drift_notes"]), 1)
         by_id_llm = {it.id: it for it in roadmap.parse_roadmap(rm)}
         self.assertIn("DM-04", by_id_llm["DM-05"].depends_on)
+
+    def test_check_stale_deterministic_and_llm(self) -> None:
+        repo = self.root / "stale_repo"
+        repo.mkdir()
+        init_git_repo(repo)
+        (repo / "src" / "app").mkdir(parents=True)
+        (repo / "src" / "app" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+        (repo / "src" / "legacy").mkdir(parents=True)
+        (repo / "src" / "legacy" / "old.py").write_text("legacy = 1\n", encoding="utf-8")
+        commit_all(repo, "initial commit")
+
+        # 1. Create and merge ticket branch roadmap/st-01
+        subprocess.run(["git", "-C", str(repo), "checkout", "-b", "roadmap/st-01"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (repo / "src" / "app" / "st01.py").write_text("done = True\n", encoding="utf-8")
+        commit_all(repo, "ship branch work")
+        subprocess.run(["git", "-C", str(repo), "checkout", "-"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(repo), "merge", "--no-ff", "-m", "Merge branch 'roadmap/st-01'", "roadmap/st-01"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # 2. Commit referencing ST-02
+        (repo / "src" / "app" / "auth.py").write_text("refresh = True\n", encoding="utf-8")
+        commit_all(repo, "feat(auth): implement ST-02 token refresh")
+
+        # 3. Delete src/legacy/old.py in git history
+        (repo / "src" / "legacy" / "old.py").unlink()
+        commit_all(repo, "refactor: remove legacy old.py")
+
+        # 4. Bookkeeping chore(roadmap): commit mentioning ST-06 should NOT flag ST-06
+        rm = repo / "ROADMAP.md"
+        rm.write_text(
+            "# Stale Test Roadmap\n\n"
+            "## Now\n"
+            "- [ ] `ST-01` Branch already merged\n"
+            "- [ ] `ST-02` Token refresh feature\n"
+            "- [ ] `ST-03` Clean up legacy module (`src/legacy/old.py`)\n"
+            "- [ ] `ST-04` Fix crash in `src/ghost/missing.py:42`\n"
+            "- [ ] `ST-05` Create `src/planned/new_feature.py` for exports\n"
+            "- [ ] `ST-06` Improve logging in `src/app/main.py`\n"
+            "- [x] `ST-07` Already done item (`src/ghost/gone.py`)\n",
+            encoding="utf-8",
+        )
+        commit_all(repo, "chore(roadmap): add ST-06 to roadmap")
+
+        res = roadmap.check_stale_tickets(rm)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "deterministic")
+        self.assertEqual(res["open_count"], 6)
+        by_id = {entry["id"]: entry for entry in res["stale"]}
+        self.assertEqual(set(by_id.keys()), {"ST-01", "ST-02", "ST-03", "ST-04"})
+
+        self.assertEqual(by_id["ST-01"]["confidence"], "high")
+        self.assertTrue(any(s["kind"] == "merged_branch" for s in by_id["ST-01"]["signals"]))
+
+        self.assertEqual(by_id["ST-02"]["confidence"], "high")
+        self.assertTrue(any(s["kind"] == "commit_ref" for s in by_id["ST-02"]["signals"]))
+        self.assertTrue(by_id["ST-02"]["suggested_sha"])
+
+        self.assertEqual(by_id["ST-03"]["confidence"], "high")
+        self.assertTrue(any(s["kind"] == "deleted_file" for s in by_id["ST-03"]["signals"]))
+
+        self.assertEqual(by_id["ST-04"]["confidence"], "medium")
+        self.assertTrue(any(s["kind"] == "missing_file" for s in by_id["ST-04"]["signals"]))
+
+        # LLM pass adds semantic finding for ST-06
+        llm_json = json.dumps({
+            "stale": [{"id": "ST-06", "confidence": "medium", "reason": "Already superseded by structured logger"}],
+        })
+
+        def fake_planner(cli: str, prompt: str, model: str | None = None):
+            return cli, [sys.executable, "-c", f"print({llm_json!r})"]
+
+        with mock.patch.object(roadmap, "command_for_cli", side_effect=fake_planner):
+            with mock.patch("roadmap_pkg.audit.detect_installed_clis", return_value=["claude"]):
+                res_llm = roadmap.check_stale_tickets_llm(rm)
+        self.assertTrue(res_llm["ok"])
+        self.assertEqual(res_llm["mode"], "llm")
+        by_id_llm = {entry["id"]: entry for entry in res_llm["stale"]}
+        self.assertIn("ST-06", by_id_llm)
+        self.assertTrue(any(s["kind"] == "llm_review" for s in by_id_llm["ST-06"]["signals"]))
+
+    def test_clean_title_structured_sections_and_prompt_wiring(self) -> None:
+        # 1. Trailing file:line paths (including multi-line specs like :49,213) are stripped cleanly
+        raw_title = (
+            "Double-stacked containers pack fine but get no loading order or guide PDF "
+            "(src/load-planner/loading-order.ts:160, src/load-planner/engine/pack.ts:49,213, src/load-planner/loading-guide.ts:97)"
+        )
+        clean, files = roadmap._clean_display_title(raw_title)
+        self.assertEqual(clean, "Double-stacked containers pack fine but get no loading order or guide PDF")
+        self.assertEqual(
+            files,
+            [
+                "src/load-planner/loading-order.ts:160",
+                "src/load-planner/engine/pack.ts:49,213",
+                "src/load-planner/loading-guide.ts:97",
+            ],
+        )
+        # Non-path parentheticals are preserved untouched
+        kept, no_files = roadmap._clean_display_title("Add billing webhook (Phase 2)")
+        self.assertEqual(kept, "Add billing webhook (Phase 2)")
+        self.assertEqual(no_files, [])
+
+        # 2. Legacy ticket without **Story:** does not mislabel technical prose as User Story
+        legacy_details = [
+            "  - The engine (allowedOrientations, packPass) limits a stack by inside height only, while buildLoadingOrder rejects any package whose top is above doorHeight (repro: 20 ft dry, 20 Euro pallets 1150 mm high, maxLayers: 2 -> DOOR_POSITION errors).",
+        ]
+        leg = roadmap._extract_structured_sections(raw_title, legacy_details)
+        self.assertEqual(leg["display_title"], clean)
+        self.assertFalse(leg["is_user_story"])
+        self.assertEqual(leg["story"], "")
+        self.assertEqual(len(leg["technical_context"]), 1)
+        self.assertIn("20 ft dry", leg["repro"])
+        self.assertEqual(len(leg["files"]), 3)
+
+        # 3. Full structured ticket parses every section and feeds runner._stage_prompts
+        rm = self.root / "ROADMAP_STRUCT.md"
+        rm.write_text(
+            "# Demo\n\n## Now\n"
+            "- [ ] `LP-14` [P1 Bug] Double-stacked containers pack fine but get no loading order or guide PDF\n"
+            "  - **Story:** As a warehouse load planner, I want double-stacked containers to produce a valid loading order so I can ship stacked loads.\n"
+            "  - **Technical Context:** The engine limits a stack by inside height only, while buildLoadingOrder rejects p.z + p.height > doorHeight (repro: 20 ft dry, 20 Euro pallets).\n"
+            "  - **Files:** `src/load-planner/loading-order.ts:160`, `src/load-planner/engine/pack.ts:49,213`\n"
+            "  - **Verify:** `npm test -- loading-order.test.ts`\n"
+            "  - **Guardrails:** Keep rejecting single packages taller than `doorHeight`.\n"
+            "  - Regression test covers stacked-valid and over-door-height cases.\n",
+            encoding="utf-8",
+        )
+        it = roadmap.parse_roadmap(rm)[0]
+        sec = roadmap._extract_structured_sections(it.title, it.details)
+        self.assertTrue(sec["is_user_story"])
+        self.assertTrue(sec["story"].startswith("As a warehouse load planner"))
+        self.assertIn("20 ft dry", sec["repro"])
+        self.assertEqual(sec["files"], ["src/load-planner/loading-order.ts:160", "src/load-planner/engine/pack.ts:49,213"])
+        self.assertIn("loading-order.test.ts", sec["verify"])
+        self.assertIn("doorHeight", sec["guardrails"])
+        self.assertEqual(len(sec["criteria"]), 1)
+
+        prompts = roadmap._stage_prompts(it, rm, self.root / "plan.md", has_planner=True, has_tester=True)
+        for needle in (
+            "Story: As a warehouse load planner",
+            "Technical Context:",
+            "Repro: 20 ft dry",
+            "Files: src/load-planner/loading-order.ts:160, src/load-planner/engine/pack.ts:49,213",
+            "Verify (must pass): `npm test -- loading-order.test.ts`",
+            "Guardrails (do not break): Keep rejecting single packages taller than `doorHeight`.",
+        ):
+            self.assertIn(needle, prompts["builder"])
+
+    def test_parked_status_parsing_transitions_and_autostart_skip(self) -> None:
+        rm = self.root / "ROADMAP_PARKED.md"
+        rm.write_text(
+            "# Parked Test\n\n## Now\n"
+            "- [p] `PK-01` Deferred pilot task\n"
+            "- [ ] `PK-02` Active next task\n",
+            encoding="utf-8",
+        )
+        items = {it.id: it for it in roadmap.parse_roadmap(rm)}
+        self.assertEqual(items["PK-01"].status, "parked")
+        self.assertEqual(items["PK-02"].status, "todo")
+
+        # start_next_ready skips PK-01 (parked) and promotes PK-02
+        started, _ = roadmap.start_next_ready(rm, spawn=False)
+        self.assertIsNotNone(started)
+        self.assertEqual(started.id, "PK-02")
+
+        # Transition PK-02 -> parked writes [p] and PK-01 -> todo writes [ ]
+        self.assertTrue(roadmap.set_item_status(rm, "PK-02", "parked", None))
+        self.assertTrue(roadmap.set_item_status(rm, "PK-01", "todo", None))
+        txt = rm.read_text(encoding="utf-8")
+        self.assertIn("- [ ] `PK-01`", txt)
+        self.assertIn("- [p] `PK-02`", txt)
+        refreshed = {it.id: it for it in roadmap.parse_roadmap(rm)}
+        self.assertEqual(refreshed["PK-01"].status, "todo")
+        self.assertEqual(refreshed["PK-02"].status, "parked")
+
+    def test_enrich_scan_draft_and_apply_preserves_tags_and_deps(self) -> None:
+        rm = self.root / "ROADMAP_ENRICH.md"
+        rm.write_text(
+            "# Enrich Test\n\n## Now\n"
+            "- [ ] `EN-01` [P2 Feature] Xero integration [depends: EN-02]\n"
+            "- [ ] `EN-02` Already enriched task\n"
+            "  - **Story:** As an admin, I want billing sync so invoices stay accurate.\n"
+            "  - **Technical Context:** Syncs via webhook.\n"
+            "  - **Files:** `src/billing/sync.ts`\n"
+            "  - **Verify:** `npm test -- sync`\n"
+            "- [x] `EN-03` Already done one-liner\n",
+            encoding="utf-8",
+        )
+        scan = roadmap.find_thin_tickets(rm)
+        self.assertTrue(scan["ok"])
+        self.assertEqual([t["id"] for t in scan["thin"]], ["EN-01"])
+        self.assertIn("Story", scan["thin"][0]["missing"])
+
+        llm_json = json.dumps({
+            "enriched": [{
+                "id": "EN-01",
+                "status_check": "needed",
+                "stale_reason": "",
+                "stale_sha": "",
+                "title": "Sync issued invoices to Xero",
+                "story": "As an exporter, I want issued invoices synced to Xero so I avoid manual re-keying.",
+                "technical_context": "OAuth2 connection per org with queued sync worker.",
+                "files": ["src/integrations/xero.ts", "src/worker/queue.ts"],
+                "verify": "npm test -- xero-sync",
+                "guardrails": "Never block invoice issuing when Xero is down.",
+            }]
+        })
+
+        def fake_planner(cli: str, prompt: str, model: str | None = None):
+            return cli, [sys.executable, "-c", f"print({llm_json!r})"]
+
+        with mock.patch.object(roadmap, "command_for_cli", side_effect=fake_planner):
+            with mock.patch("roadmap_pkg.audit.detect_installed_clis", return_value=["claude"]):
+                drafted = roadmap.draft_ticket_enrichments(rm, ["EN-01"])
+        self.assertTrue(drafted["ok"])
+        self.assertEqual(drafted["count"], 1)
+        self.assertEqual(drafted["drafts"][0]["status_check"], "needed")
+
+        applied = roadmap.apply_ticket_enrichments(rm, drafted["drafts"])
+        self.assertTrue(applied["ok"])
+        self.assertEqual(applied["applied"], ["EN-01"])
+
+        # Verify tags, [depends: EN-02], and structured fields are all preserved/written cleanly
+        en1 = next(it for it in roadmap.parse_roadmap(rm) if it.id == "EN-01")
+        self.assertEqual(en1.title, "Sync issued invoices to Xero")
+        self.assertIn("P2 Feature", en1.tags)
+        self.assertEqual(en1.depends_on, ["EN-02"])
+        sec = roadmap._extract_structured_sections(en1.title, en1.details)
+        self.assertTrue(sec["is_user_story"])
+        self.assertEqual(sec["files"], ["src/integrations/xero.ts", "src/worker/queue.ts"])
+        self.assertEqual(sec["verify"], "npm test -- xero-sync")
+        self.assertIn("Never block invoice issuing", sec["guardrails"])
+
+        # After enrichment, EN-01 is no longer flagged as thin
+        scan_after = roadmap.find_thin_tickets(rm)
+        self.assertEqual(scan_after["thin_count"], 0)
+
+    def test_check_stale_http_endpoints_and_startup_hook(self) -> None:
+        repo = self.root / "stale_srv_repo"
+        repo.mkdir()
+        init_git_repo(repo)
+        (repo / "src").mkdir()
+        (repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        commit_all(repo, "feat: implement SR-01 already")
+
+        rm = repo / "ROADMAP.md"
+        rm.write_text(
+            "# Server Stale Test\n\n"
+            "## Now\n"
+            "- [ ] `SR-01` Already committed task\n"
+            "- [ ] `SR-02` Still open task (`src/a.py`)\n",
+            encoding="utf-8",
+        )
+        roadmap.save_config(rm, {"check_stale_on_startup": True})
+
+        port = roadmap._pick_free_port()
+        srv_thread = threading.Thread(target=roadmap.serve_board, args=(rm, port, False), daemon=True)
+        srv_thread.start()
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    conn.request("GET", "/health")
+                    if conn.getresponse().status == 200:
+                        conn.close()
+                        break
+                    conn.close()
+                except OSError:
+                    time.sleep(0.05)
+
+            # Extract session token from GET /
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            html_body = resp.read().decode("utf-8")
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            m_tok = re.search(r'"api_token"\s*:\s*"([^"]+)"', html_body)
+            self.assertIsNotNone(m_tok)
+            token = m_tok.group(1)
+
+            # Startup hook populated startup_stale in /api/state
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/state")
+            st_data = json.loads(conn.getresponse().read().decode("utf-8"))
+            conn.close()
+            self.assertTrue(st_data["meta"]["check_stale_on_startup"])
+            self.assertIsNotNone(st_data["meta"]["startup_stale"])
+            self.assertEqual(st_data["meta"]["startup_stale"]["stale_count"], 1)
+            self.assertEqual(st_data["meta"]["startup_stale"]["stale"][0]["id"], "SR-01")
+
+            headers = {
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{port}",
+                "Sec-Fetch-Site": "same-origin",
+                "X-Roadmap-Token": token,
+            }
+
+            # Toggle check_stale_on_startup off via /api/agents
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/agents", body=json.dumps({"check_stale_on_startup": False}), headers=headers)
+            ag_resp = json.loads(conn.getresponse().read().decode("utf-8"))
+            conn.close()
+            self.assertFalse(ag_resp["check_stale_on_startup"])
+
+            # POST /api/check-stale
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/check-stale", body=json.dumps({"mode": "deterministic"}), headers=headers)
+            chk_resp = json.loads(conn.getresponse().read().decode("utf-8"))
+            conn.close()
+            self.assertTrue(chk_resp["ok"])
+            self.assertEqual(chk_resp["stale_count"], 1)
+
+            # POST /api/check-stale/apply marks SR-01 done
+            entry = chk_resp["stale"][0]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/check-stale/apply",
+                body=json.dumps({"tickets": [{"id": entry["id"], "sha": entry["suggested_sha"], "summary": entry["suggested_summary"]}]}),
+                headers=headers,
+            )
+            app_resp = json.loads(conn.getresponse().read().decode("utf-8"))
+            conn.close()
+            self.assertTrue(app_resp["ok"])
+            self.assertEqual(app_resp["marked"], ["SR-01"])
+            self.assertEqual(app_resp["errors"], [])
+
+            # Verify ROADMAP.md updated and startup_stale cleared
+            items_after = {it.id: it for it in roadmap.parse_roadmap(rm)}
+            self.assertEqual(items_after["SR-01"].status, "done")
+            self.assertEqual(items_after["SR-02"].status, "todo")
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/state")
+            st_after = json.loads(conn.getresponse().read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(st_after["meta"]["startup_stale"]["stale_count"], 0)
+        finally:
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                conn.request("POST", "/api/shutdown", body="{}", headers={
+                    "Content-Type": "application/json",
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Roadmap-Token": locals().get("token", ""),
+                })
+                conn.getresponse().read()
+                conn.close()
+            except Exception:
+                pass
+            srv_thread.join(timeout=3)
 
     def test_ticket_category_pill_colors(self) -> None:
         tpl = (SKILL_DIR / "scripts" / "board_template.html").read_text(encoding="utf-8")
@@ -1659,6 +2049,648 @@ class DrainUnreadBodyTests(unittest.TestCase):
         self.assertEqual(roadmap.drain_unread_body(big, str(10 * roadmap._MAX_DRAIN_BYTES), 0), roadmap._MAX_DRAIN_BYTES)
         short = io.BytesIO(b"x" * 10)
         self.assertEqual(roadmap.drain_unread_body(short, "1000", 0), 10)
+
+
+class ResumeAndFailoverTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self._state_td = tempfile.TemporaryDirectory()
+        self._prev_state = os.environ.get("ROADMAP_STATE_DIR")
+        os.environ["ROADMAP_STATE_DIR"] = self._state_td.name
+        self.rm = self.root / "ROADMAP.md"
+        self.rm.write_text("# Demo\n\n## Now\n- [~] `RF-01` Resume & failover test\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        if self._prev_state is None:
+            os.environ.pop("ROADMAP_STATE_DIR", None)
+        else:
+            os.environ["ROADMAP_STATE_DIR"] = self._prev_state
+        self._td.cleanup()
+        self._state_td.cleanup()
+
+    def test_failover_candidates_prefers_configured_roles_then_installed(self) -> None:
+        roles = {"planner": "agy", "builder": "claude", "tester": "codex"}
+        installed = ["claude", "codex", "agy", "grok"]
+        cands = roadmap.failover_candidates("codex", roles, installed)
+        self.assertEqual(cands, ["claude", "agy", "grok"])
+        cands_after = roadmap.failover_candidates("codex", roles, installed, tried={"codex", "claude"})
+        self.assertEqual(cands_after, ["agy", "grok"])
+
+    def test_restart_resumes_from_last_stopped_stage(self) -> None:
+        roadmap.save_config(
+            self.rm,
+            {
+                "roles": {"planner": "claude", "builder": "agy", "tester": "codex"},
+                "worktrees": False,
+                "auto_failover": False,
+            },
+        )
+        ran_stages: list[tuple[str, str]] = []
+        fail_tester = True
+
+        def fake_cmd(cli: str, prompt: str, model: str | None = None):
+            stage = "planner" if "Role: PLANNER" in prompt else ("tester" if "Role: TESTER" in prompt else "builder")
+            ran_stages.append((stage, cli))
+            if stage == "tester" and fail_tester:
+                return cli, [sys.executable, "-c", "import sys; print('auth expired'); sys.exit(1)"]
+            if stage == "tester":
+                # Simulate tester finishing the ticket
+                code = (
+                    "import pathlib, sys; "
+                    "p = pathlib.Path(sys.argv[1]); "
+                    "p.write_text(p.read_text(encoding='utf-8').replace('- [~]', '- [x]'), encoding='utf-8'); "
+                    "print('tester passed')"
+                )
+                return cli, [sys.executable, "-c", code, str(self.rm)]
+            return cli, [sys.executable, "-c", f"print('{stage} ok')"]
+
+        with mock.patch.object(roadmap, "detect_installed_clis", return_value=["claude", "codex", "agy"]), \
+             mock.patch.object(roadmap, "command_for_cli", side_effect=fake_cmd):
+            rc1 = roadmap.run_ticket_pipeline(self.rm, "RF-01")
+        self.assertEqual(rc1, 1)
+        self.assertEqual(ran_stages, [("planner", "claude"), ("builder", "agy"), ("tester", "codex")])
+        self.assertEqual(roadmap.last_stopped_stage(self.rm, "RF-01"), "tester")
+        rs1 = roadmap.load_run_statuses(self.rm).get("RF-01") or {}
+        self.assertEqual(rs1.get("state"), "failed")
+        self.assertEqual(rs1.get("stage"), "tester")
+        self.assertEqual(rs1.get("agent"), "codex")
+
+        # Now user fixes codex auth and resumes from last stopped stage: planner & builder must be skipped!
+        ran_stages.clear()
+        fail_tester = False
+        stopped = roadmap.last_stopped_stage(self.rm, "RF-01")
+        with mock.patch.object(roadmap, "detect_installed_clis", return_value=["claude", "codex", "agy"]), \
+             mock.patch.object(roadmap, "command_for_cli", side_effect=fake_cmd):
+            rc2 = roadmap.run_ticket_pipeline(self.rm, "RF-01", start_stage=stopped)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(ran_stages, [("tester", "codex")])
+        self.assertEqual(roadmap.load_run_statuses(self.rm).get("RF-01", {}).get("state"), "completed")
+        self.assertIsNone(roadmap.last_stopped_stage(self.rm, "RF-01"))
+        log_txt = (roadmap.runs_dir_for(self.rm) / "RF-01.log").read_text(encoding="utf-8")
+        self.assertIn("skipped (resuming from Tester)", log_txt)
+
+    def test_auto_failover_switches_agent_when_enabled(self) -> None:
+        roadmap.save_config(
+            self.rm,
+            {
+                "roles": {"planner": "none", "builder": "claude", "tester": "codex"},
+                "models": {"planner": "", "builder": "", "tester": "gpt-5.4@high"},
+                "worktrees": False,
+                "auto_failover": True,
+            },
+        )
+        calls: list[tuple[str, str | None]] = []
+
+        def fake_cmd(cli: str, prompt: str, model: str | None = None):
+            calls.append((cli, model))
+            if cli == "codex":
+                return cli, [sys.executable, "-c", "import sys; print('401 re-auth required'); sys.exit(1)"]
+            if "Role: TESTER" in prompt:
+                code = (
+                    "import pathlib, sys; "
+                    "p = pathlib.Path(sys.argv[1]); "
+                    "p.write_text(p.read_text(encoding='utf-8').replace('- [~]', '- [x]'), encoding='utf-8'); "
+                    "print('failover tester passed')"
+                )
+                return cli, [sys.executable, "-c", code, str(self.rm)]
+            return cli, [sys.executable, "-c", "print('builder ok')"]
+
+        with mock.patch.object(roadmap, "detect_installed_clis", return_value=["claude", "codex", "agy"]), \
+             mock.patch.object(roadmap, "command_for_cli", side_effect=fake_cmd):
+            rc = roadmap.run_ticket_pipeline(self.rm, "RF-01")
+        self.assertEqual(rc, 0)
+        # Builder ran on claude, Tester tried codex (with its model), failed, failed over to claude (with default model None)
+        self.assertEqual(calls, [("claude", None), ("codex", "gpt-5.4@high"), ("claude", None)])
+        self.assertEqual(roadmap.load_run_statuses(self.rm).get("RF-01", {}).get("state"), "completed")
+        log_txt = (roadmap.runs_dir_for(self.rm) / "RF-01.log").read_text(encoding="utf-8")
+        self.assertIn("Auto-Failover switching to claude", log_txt)
+        comments = roadmap.load_ticket_comments(self.rm, "RF-01")
+        self.assertTrue(any("Auto-failover: Tester switched from codex to claude" in c.get("body", "") for c in comments))
+
+    def test_auto_failover_exhausted_records_failed_stage(self) -> None:
+        roadmap.save_config(
+            self.rm,
+            {
+                "roles": {"planner": "none", "builder": "claude", "tester": "codex"},
+                "worktrees": False,
+                "auto_failover": True,
+            },
+        )
+        attempted: list[str] = []
+
+        def fake_cmd(cli: str, prompt: str, model: str | None = None):
+            if "Role: TESTER" in prompt:
+                attempted.append(cli)
+                return cli, [sys.executable, "-c", "import sys; sys.exit(2)"]
+            return cli, [sys.executable, "-c", "print('builder ok')"]
+
+        with mock.patch.object(roadmap, "detect_installed_clis", return_value=["claude", "codex"]), \
+             mock.patch.object(roadmap, "command_for_cli", side_effect=fake_cmd):
+            rc = roadmap.run_ticket_pipeline(self.rm, "RF-01")
+        self.assertEqual(rc, 2)
+        self.assertEqual(attempted, ["codex", "claude"])
+        rs = roadmap.load_run_statuses(self.rm).get("RF-01") or {}
+        self.assertEqual(rs.get("state"), "failed")
+        self.assertEqual(rs.get("stage"), "tester")
+        self.assertIn("failed on all agents", rs.get("message", ""))
+
+    def test_config_and_cli_auto_failover_flag(self) -> None:
+        self.assertFalse(roadmap.load_config(self.rm).get("auto_failover"))
+        parser = roadmap.build_parser()
+        args = roadmap.parse_cli_args(parser, ["agents", "--auto-failover", "on", str(self.rm)])
+        self.assertEqual(args.auto_failover, "on")
+        roadmap.save_config(self.rm, {"auto_failover": True})
+        self.assertTrue(roadmap.load_config(self.rm).get("auto_failover"))
+        _, meta, _ = roadmap.build_board_state(roadmap.parse_roadmap(self.rm), "Demo", self.rm)
+        self.assertTrue(meta.get("auto_failover"))
+
+
+class AuditLoopTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "_state"
+        self.orig_state_env = os.environ.get("ROADMAP_STATE_DIR")
+        os.environ["ROADMAP_STATE_DIR"] = str(self.state_dir)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo)
+        self.rm = self.repo / "ROADMAP.md"
+        self.rm.write_text("# Roadmap\n\n## Now\n- [ ] **AU-01** Sample ticket\n", encoding="utf-8")
+        commit_all(self.repo, "initial")
+
+    def tearDown(self) -> None:
+        if self.orig_state_env is None:
+            os.environ.pop("ROADMAP_STATE_DIR", None)
+        else:
+            os.environ["ROADMAP_STATE_DIR"] = self.orig_state_env
+        self.tmp.cleanup()
+
+    def test_build_audit_prompt_modes(self) -> None:
+        ro = roadmap.build_audit_prompt(self.repo, scope=["bugs"], depth="quick", mode="readonly")
+        self.assertIn("READ-ONLY codebase audit", ro)
+        self.assertIn("Mode: readonly", ro)
+
+        bl = roadmap.build_audit_prompt(
+            self.repo,
+            scope=["bugs"],
+            depth="deep",
+            mode="bug-loop",
+            pass_num=2,
+            max_passes=10,
+            audit_branch="audit/run-2026-12-11",
+        )
+        self.assertIn("Mode: bug-loop", bl)
+        self.assertIn("pass 2 of 10", bl)
+        self.assertIn("audit/run-2026-12-11", bl)
+        self.assertIn("NEVER run `git push`", bl)
+
+    def test_run_audit_cli_parses_mode_and_max_passes(self) -> None:
+        parser = roadmap.build_parser()
+        args = roadmap.parse_cli_args(
+            parser,
+            ["_run-audit", "--mode", "bug-loop", "--max-passes", "7", str(self.rm)],
+        )
+        self.assertEqual(args.mode, "bug-loop")
+        self.assertEqual(args.max_passes, 7)
+
+    def test_bug_loop_converges_clean_and_creates_audit_branch(self) -> None:
+        import roadmap_pkg.audit as audit_mod
+
+        calls = []
+
+        def fake_cmd(cli: str, prompt: str, model: str | None = None):
+            pass_idx = len(calls) + 1
+            calls.append(pass_idx)
+            audits_dir = self.repo / "docs" / "audits"
+            audits_dir.mkdir(parents=True, exist_ok=True)
+            if pass_idx == 1:
+                content = (
+                    "# Codebase Audit\n\n"
+                    "## Bugs\n\n"
+                    "- [x] **[1] [P1] Bug** — Fix null check in parser\n"
+                    "  Missing null check.\n"
+                    "  Crashes on empty input.\n"
+                    "  📍 `app.py:10`\n"
+                    "  ↳ Fixed: `abc1234` — added guard\n"
+                )
+            else:
+                content = (
+                    "# Codebase Audit\n\n"
+                    "## Bugs\n\n"
+                    "No surviving bugs found.\n"
+                )
+            script = (
+                "import pathlib, sys; "
+                "p = pathlib.Path(sys.argv[1]); "
+                "p.write_text(sys.argv[2], encoding='utf-8'); "
+                "print('Phase 3 complete')"
+            )
+            out_md = audits_dir / f"audit-2026-12-11-pass-{pass_idx}.md"
+            return cli, [sys.executable, "-c", script, str(out_md), content]
+
+        with mock.patch.object(roadmap, "command_for_cli", side_effect=fake_cmd):
+            rc = audit_mod.run_audit_task(
+                self.rm,
+                cli="claude",
+                scope=["bugs", "refactor"],
+                depth="quick",
+                mode="bug-loop",
+                max_passes=5,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [1, 2])
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.repo, text=True
+        ).strip()
+        self.assertTrue(branch.startswith("audit/run-"), f"Expected audit branch, got {branch}")
+        log_txt = (roadmap.runs_dir_for(self.rm) / "AUDIT.log").read_text(encoding="utf-8")
+        self.assertIn("Converged clean", log_txt)
+        items_after = roadmap.parse_roadmap(self.rm)
+        synced = [it for it in items_after if "Fix null check in parser" in it.title]
+        self.assertEqual(len(synced), 1)
+        self.assertEqual(synced[0].status, "done")
+        comp_sum, _, _ = roadmap._extract_completed_block(synced[0].details)
+        self.assertIn("added guard", comp_sum)
+        self.assertEqual(roadmap._extract_completed_sha(comp_sum), "abc1234")
+        # Running sync again with the same finding is idempotent (no duplicate tickets)
+        rm_text_before = self.rm.read_text(encoding="utf-8")
+        dup_res = audit_mod.sync_audit_loop_findings_to_roadmap(
+            self.rm,
+            [{"num": 1, "sev": "P1", "category": "Bug", "title": "Fix null check in parser", "done": True}],
+        )
+        self.assertEqual(dup_res["fixed"], [])
+        self.assertEqual(self.rm.read_text(encoding="utf-8"), rm_text_before)
+
+    def test_bug_loop_stops_on_stagnation(self) -> None:
+        import roadmap_pkg.audit as audit_mod
+
+        calls = []
+
+        def fake_cmd(cli: str, prompt: str, model: str | None = None):
+            pass_idx = len(calls) + 1
+            calls.append(pass_idx)
+            audits_dir = self.repo / "docs" / "audits"
+            audits_dir.mkdir(parents=True, exist_ok=True)
+            content = (
+                "# Codebase Audit\n\n"
+                "## Bugs\n\n"
+                "- [ ] **[1] [P1] Bug** — Unfixable external API bug\n"
+                "  External API returns 500.\n"
+                "  Upstream outage.\n"
+                "  📍 `client.py:42`\n"
+            )
+            script = (
+                "import pathlib, sys; "
+                "p = pathlib.Path(sys.argv[1]); "
+                "p.write_text(sys.argv[2], encoding='utf-8'); "
+                "print('Phase 3 complete')"
+            )
+            out_md = audits_dir / f"audit-2026-12-11-pass-{pass_idx}.md"
+            return cli, [sys.executable, "-c", script, str(out_md), content]
+
+        with mock.patch.object(roadmap, "command_for_cli", side_effect=fake_cmd):
+            rc = audit_mod.run_audit_task(
+                self.rm,
+                cli="claude",
+                mode="bug-loop",
+                max_passes=5,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [1])
+        log_txt = (roadmap.runs_dir_for(self.rm) / "AUDIT.log").read_text(encoding="utf-8")
+        self.assertIn("Stopped on stagnation", log_txt)
+        items_after = roadmap.parse_roadmap(self.rm)
+        surviving = [it for it in items_after if "Unfixable external API bug" in it.title]
+        self.assertEqual(len(surviving), 1)
+        self.assertEqual(surviving[0].status, "todo")
+
+    def test_merge_and_push_audit_branch_integrates_and_cleans_up(self) -> None:
+        import roadmap_pkg.audit as audit_mod
+
+        # Create a bare origin remote and push default branch
+        bare = self.root / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=self.repo, check=True)
+        def_br = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.repo, text=True).strip()
+        subprocess.run(["git", "push", "-q", "-u", "origin", def_br], cwd=self.repo, check=True)
+
+        # Create audit/run-2026-12-11 with 1 fix commit
+        subprocess.run(["git", "checkout", "-q", "-b", "audit/run-2026-12-11"], cwd=self.repo, check=True)
+        (self.repo / "fix.txt").write_text("fixed bug\n", encoding="utf-8")
+        commit_all(self.repo, "fix(audit): resolve bug")
+
+        st = audit_mod.get_audit_branch_status(self.rm)
+        self.assertTrue(st["exists"])
+        self.assertEqual(st["branch"], "audit/run-2026-12-11")
+        self.assertEqual(st["ahead"], 1)
+        self.assertTrue(st["has_origin"])
+
+        res = audit_mod.merge_and_push_audit_branch(self.rm, push=True)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["merged"])
+        self.assertTrue(res["pushed"])
+
+        # Back on default branch, fix.txt is present, audit branch deleted, origin updated
+        cur_br = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.repo, text=True).strip()
+        self.assertEqual(cur_br, def_br)
+        self.assertTrue((self.repo / "fix.txt").exists())
+        self.assertFalse(audit_mod.get_audit_branch_status(self.rm)["exists"])
+        remote_head = subprocess.check_output(["git", "rev-parse", f"refs/heads/{def_br}"], cwd=bare, text=True).strip()
+        local_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
+        self.assertEqual(remote_head, local_head)
+
+
+class ArchivedTicketTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "_state"
+        self.orig_state_env = os.environ.get("ROADMAP_STATE_DIR")
+        os.environ["ROADMAP_STATE_DIR"] = str(self.state_dir)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo)
+        self.rm = self.repo / "ROADMAP.md"
+        self.rm.write_text(
+            "# Roadmap\n\n## Now\n"
+            "- [ ] `AR-01` Stale-port cleanup in start script\n"
+            "  - **Story:** As a developer, I want stale-port cleanup so startup never fails.\n"
+            "- [ ] `AR-02` Stale-port cleanup in start script duplicate\n",
+            encoding="utf-8",
+        )
+        commit_all(self.repo, "initial")
+
+    def tearDown(self) -> None:
+        if self.orig_state_env is None:
+            os.environ.pop("ROADMAP_STATE_DIR", None)
+        else:
+            os.environ["ROADMAP_STATE_DIR"] = self.orig_state_env
+        self.tmp.cleanup()
+
+    def test_archive_preserves_history_and_check_stale_matches_it(self) -> None:
+        ok = roadmap.set_item_status(self.rm, "AR-01", "archived", None)
+        self.assertTrue(ok)
+        raw = self.rm.read_text(encoding="utf-8")
+        self.assertIn("- [-] `AR-01` Stale-port cleanup in start script", raw)
+        self.assertIn("As a developer, I want stale-port cleanup", raw)
+
+        items = roadmap.parse_roadmap(self.rm)
+        by_id = {it.id: it for it in items}
+        self.assertEqual(by_id["AR-01"].status, "archived")
+        self.assertEqual(by_id["AR-02"].status, "todo")
+
+        # Check Stale skips archived AR-01 as an open item, and flags AR-02 against AR-01's history
+        report = roadmap.check_stale_tickets(self.rm)
+        self.assertEqual(report["open_count"], 1)
+        stale_ids = [s["id"] for s in report["stale"]]
+        self.assertIn("AR-02", stale_ids)
+        ar02 = next(s for s in report["stale"] if s["id"] == "AR-02")
+        self.assertTrue(any(sig["kind"] == "history_match" and "AR-01" in sig["summary"] for sig in ar02["signals"]))
+
+    def test_apply_ticket_enrichments_auto_commits_only_roadmap(self) -> None:
+        import roadmap_pkg.audit as audit_mod
+
+        # Create an unrelated dirty file that must NOT be swept into the enrichment commit
+        unrelated = self.repo / "wip.txt"
+        unrelated.write_text("unrelated work\n", encoding="utf-8")
+        subprocess.run(["git", "add", "wip.txt"], cwd=self.repo, check=True)
+
+        res = audit_mod.apply_ticket_enrichments(
+            self.rm,
+            [{
+                "id": "AR-02",
+                "title": "Clean up stale ports",
+                "story": "As a developer, I want stale ports cleaned up so startup succeeds.",
+                "technical_context": "Port cleanup only matched dev mode.",
+                "files": ["start.sh:10"],
+                "verify": "bash -n start.sh",
+            }],
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["applied"], ["AR-02"])
+        self.assertTrue(res["committed"])
+        last_files = subprocess.check_output(
+            ["git", "show", "--name-only", "--format=", "HEAD"], cwd=self.repo, text=True
+        ).splitlines()
+        self.assertEqual([f for f in last_files if f.strip()], ["ROADMAP.md"])
+        # Unrelated staged file remains staged and uncommitted
+        st = subprocess.check_output(["git", "status", "--porcelain"], cwd=self.repo, text=True)
+        self.assertIn("A  wip.txt", st)
+
+    def test_builder_prompt_includes_scoping_followup_ticket_rule(self) -> None:
+        import roadmap_pkg.runner as runner_mod
+
+        items = roadmap.parse_roadmap(self.rm)
+        prompts = runner_mod._stage_prompts(
+            items[0],
+            self.rm,
+            self.repo / "plan.md",
+            True,
+            True,
+        )
+        self.assertIn("SCOPING / DESIGN / ADR-ONLY TICKET RULE", prompts["builder"])
+        self.assertIn("- [p]", prompts["builder"])
+
+    def test_auto_start_chain_promotes_only_linked_next_ticket(self) -> None:
+        import roadmap_pkg.runner as runner_mod
+
+        self.rm.write_text(
+            "# Roadmap\n\n## Now\n"
+            "- [~] `PB-01` Stage 1\n"
+            "- [ ] `ST-01` Unrelated standalone ticket\n"
+            "- [ ] `PB-02` Stage 2 [depends: PB-01]\n"
+            "- [ ] `PB-03` Stage 3 [depends: PB-02]\n",
+            encoding="utf-8",
+        )
+        roadmap.save_config(self.rm, {"auto_start": False, "auto_start_chain": True})
+        scheduled: list[tuple[str, str, int]] = []
+        spawned: list[str] = []
+
+        def fake_schedule(rm_path, from_id, next_id, delay_s):
+            scheduled.append((from_id, next_id, delay_s))
+
+        def fake_spawn(rm_path, item, **_kwargs):
+            self.assertIsInstance(item, roadmap.RoadmapItem)
+            spawned.append(item.id)
+            return {"id": item.id, "pid": 99999}
+
+        # Finishing PB-01 schedules a 10s countdown for PB-02 (does not start immediately)
+        with mock.patch.object(runner_mod, "_spawn_chain_delay_worker", side_effect=fake_schedule), \
+             mock.patch.object(roadmap, "spawn_agent_for_ticket", side_effect=fake_spawn):
+            finished, nxt = runner_mod.finish_active(self.rm, "Done stage 1", None, item_id="PB-01")
+        self.assertIsNotNone(finished)
+        self.assertIsNotNone(nxt)
+        self.assertEqual(nxt.id, "PB-02")
+        self.assertEqual(scheduled, [("PB-01", "PB-02", 10)])
+        self.assertEqual(spawned, [])
+        pc = runner_mod.load_pending_chain(self.rm)
+        self.assertIsNotNone(pc)
+        self.assertEqual(pc["next_id"], "PB-02")
+        self.assertEqual(pc["delay_seconds"], 10)
+        # During the 10s grace window, PB-02 is still todo and can be cancelled
+        self.assertEqual({it.id: it.status for it in roadmap.parse_roadmap(self.rm)}["PB-02"], "todo")
+
+        # Before start_at, check_due_pending_chain does not fire
+        with mock.patch.object(roadmap, "spawn_agent_for_ticket", side_effect=fake_spawn):
+            due_early, _ = runner_mod.check_due_pending_chain(self.rm)
+        self.assertIsNone(due_early)
+        self.assertEqual(spawned, [])
+
+        # Simulate countdown reaching 0 (start_at in the past) -> server watchdog fires PB-02
+        p_file = runner_mod.pending_chain_path_for(self.rm)
+        pdata = json.loads(p_file.read_text(encoding="utf-8"))
+        pdata["start_at"] = time.time() - 1.0
+        p_file.write_text(json.dumps(pdata), encoding="utf-8")
+        with mock.patch.object(roadmap, "spawn_agent_for_ticket", side_effect=fake_spawn):
+            nxt2, _ = runner_mod.check_due_pending_chain(self.rm)
+        self.assertIsNotNone(nxt2)
+        self.assertEqual(nxt2.id, "PB-02")
+        self.assertEqual(spawned, ["PB-02"])
+        self.assertIsNone(runner_mod.load_pending_chain(self.rm))
+        by_id = {it.id: it for it in roadmap.parse_roadmap(self.rm)}
+        self.assertEqual(by_id["PB-01"].status, "done")
+        self.assertEqual(by_id["PB-02"].status, "in_progress")
+        self.assertEqual(by_id["ST-01"].status, "todo")
+        self.assertEqual(by_id["PB-03"].status, "todo")
+
+    def test_start_next_in_chain_calls_real_spawn_without_type_error(self) -> None:
+        import roadmap_pkg.runner as runner_mod
+
+        self.rm.write_text(
+            "# Roadmap\n\n## Now\n"
+            "- [x] `RM-39` Xero integration\n"
+            "- [ ] `RM-40` QuickBooks integration [depends: RM-39]\n",
+            encoding="utf-8",
+        )
+        roadmap.save_config(self.rm, {"auto_start": False, "auto_start_chain": True, "roles": {"planner": "claude", "builder": "codex", "tester": "agy"}})
+
+        class _FakeProc:
+            pid = 42424
+
+            def poll(self):
+                return None
+
+            def wait(self):
+                return 0
+
+        with mock.patch.object(roadmap, "detect_installed_clis", return_value=["claude", "codex", "agy"]), \
+             mock.patch.object(runner_mod, "detect_installed_clis", return_value=["claude", "codex", "agy"]), \
+             mock.patch.object(runner_mod.subprocess, "Popen", return_value=_FakeProc()) as popen_mock:
+            nxt, info = runner_mod.start_next_in_chain(self.rm, "RM-39", delay_seconds=0)
+        self.assertIsNotNone(nxt)
+        self.assertEqual(nxt.id, "RM-40")
+        self.assertIsNotNone(info)
+        self.assertEqual(info["id"], "RM-40")
+        self.assertEqual(info["pid"], 42424)
+        self.assertTrue(popen_mock.called)
+
+    def test_start_next_in_chain_auto_enriches_bare_ticket_and_rolls_back_on_spawn_failure(self) -> None:
+        import roadmap_pkg.audit as audit_mod
+        import roadmap_pkg.runner as runner_mod
+
+        self.rm.write_text(
+            "# Roadmap\n\n## Now\n"
+            "- [x] `CH-01` Done foundation\n"
+            "- [ ] `CH-02` Bare title only chained ticket [depends: CH-01]\n",
+            encoding="utf-8",
+        )
+        commit_all(self.repo, "add ch-02")
+        roadmap.save_config(self.rm, {"auto_start": False, "auto_start_chain": True})
+        spawned_items: list[roadmap.RoadmapItem] = []
+
+        def fake_enrich_cmd(cli: str, prompt: str, model: str | None = None):
+            payload = json.dumps({
+                "enriched": [{
+                    "id": "CH-02",
+                    "status_check": "needed",
+                    "stale_reason": "",
+                    "stale_sha": "",
+                    "title": "Bare title only chained ticket",
+                    "story": "As a developer, I want CH-02 enriched so agents have full context.",
+                    "technical_context": "Adds implementation on top of CH-01.",
+                    "files": ["ROADMAP.md"],
+                    "verify": "python3 -m unittest",
+                    "guardrails": "Keep CH-01 working.",
+                }]
+            })
+            return cli, [sys.executable, "-c", "import sys; print(sys.argv[1])", payload]
+
+        def fake_spawn(rm_path, item, **_kwargs):
+            spawned_items.append(item)
+            return {"id": item.id, "pid": 51515}
+
+        with mock.patch.object(roadmap, "command_for_cli", side_effect=fake_enrich_cmd), \
+             mock.patch.object(audit_mod, "detect_installed_clis", return_value=["claude"]), \
+             mock.patch.object(roadmap, "spawn_agent_for_ticket", side_effect=fake_spawn):
+            nxt, info = runner_mod.start_next_in_chain(self.rm, "CH-01", delay_seconds=0)
+        self.assertIsNotNone(nxt)
+        self.assertIsNotNone(info)
+        self.assertEqual(len(spawned_items), 1)
+        self.assertIn("Enriched", spawned_items[0].tags)
+        raw = self.rm.read_text(encoding="utf-8")
+        self.assertIn("As a developer, I want CH-02 enriched", raw)
+
+        # Now verify rollback from in_progress back to todo if spawning raises or returns None
+        self.rm.write_text(
+            "# Roadmap\n\n## Now\n"
+            "- [x] `CH-01` Done foundation\n"
+            "- [ ] `CH-03` Detailed ticket [depends: CH-01]\n"
+            "  - **Story:** As a dev, I want X so I can Y.\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(roadmap, "spawn_agent_for_ticket", side_effect=RuntimeError("boom")):
+            nxt_fail, info_fail = runner_mod.start_next_in_chain(self.rm, "CH-01", delay_seconds=0)
+        self.assertIsNone(nxt_fail)
+        self.assertIsNone(info_fail)
+        self.assertEqual({it.id: it.status for it in roadmap.parse_roadmap(self.rm)}["CH-03"], "todo")
+
+    def test_check_stale_ignores_external_absolute_paths_and_resolves_repo_abs_paths(self) -> None:
+        (self.repo / "start.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+        repo_abs = (self.repo / "start.sh").resolve().as_posix()
+        self.rm.write_text(
+            "# Roadmap\n\n## Now\n"
+            "- [ ] `AB-01` Fix startup script\n"
+            f"  - **Blocked:** Local edits in {repo_abs} and /tmp/external/notes.md\n",
+            encoding="utf-8",
+        )
+        report = roadmap.check_stale_tickets(self.rm)
+        self.assertEqual(report["stale"], [])
+
+    def test_stream_process_output_emits_heartbeat_step_and_timeout_warnings(self) -> None:
+        import io
+        import roadmap_pkg.runner as runner_mod
+
+        script = (
+            "import sys, time; "
+            "print('exec npx vitest run tests/unit/sample.test.ts', flush=True); "
+            "time.sleep(0.95); "
+            "print('succeeded in 950ms', flush=True)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        buf = io.BytesIO()
+        captured: list[str] = []
+        rc = runner_mod._stream_process_output(
+            proc,
+            "codex",
+            buf,
+            stage_label="Builder: codex",
+            stage_timeout=1,
+            heartbeat_sec=0.35,
+            captured_lines=captured,
+        )
+        self.assertEqual(rc, 0)
+        text = buf.getvalue().decode("utf-8")
+        self.assertIn("⏳ Running step: npx vitest run tests/unit/sample.test.ts", text)
+        self.assertIn("⏳ Still working (Builder: codex ·", text)
+        self.assertIn("⚠️ Stage timeout warning: 80% elapsed", text)
+        # Duration banner should NOT duplicate agent output inside captured_lines tail
+        self.assertNotIn("⏳ Still working", "\n".join(captured))
 
 
 if __name__ == "__main__":

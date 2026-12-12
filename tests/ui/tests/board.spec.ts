@@ -25,7 +25,7 @@ test.describe("Kanban board", () => {
     await expect(page.locator("#kpi-pct")).toHaveText("14%");
     await expect(page.locator("#kpi-frac")).toContainText("1 / 7");
     await expect(page.locator("#kpi-next")).toContainText("AA-02");
-    await expect(page.locator("#kpi-prog")).toHaveText("1");
+    await expect(page.locator("#kpi-parked")).toHaveText("0");
     await expect(page.locator("#kpi-epics")).toHaveText("0 / 2");
   });
 
@@ -57,9 +57,11 @@ test.describe("Kanban board", () => {
     await expect(page.locator("#mount .card")).toHaveCount(3);
     await page.locator("#clear-filters").click();
 
-    await page.locator("#hide-done-btn").click();
-    await expect(page.locator("#hide-done-btn")).toHaveAttribute("aria-checked", "true");
-    await expect(card(page, "AA-01")).toHaveCount(0);
+    await page.locator('[data-collapse-col="done"]').click();
+    await expect(page.locator('.col.col-done')).toHaveClass(/col-collapsed/);
+    await expect(card(page, "AA-01")).not.toBeVisible();
+    await page.locator('.col.col-done .col-rail').click();
+    await expect(card(page, "AA-01")).toBeVisible();
     expect(pageErrors).toEqual([]);
   });
 

@@ -13,7 +13,7 @@ from pathlib import Path
 from .git_ops import check_ticket_branch_merged
 from .storage import record_completion_time, write_text_atomic
 
-CHECKBOX_RE = re.compile(r"^(\s*-\s*)\[([ xX~!/])\]\s+(.*)$")
+CHECKBOX_RE = re.compile(r"^(\s*-\s*)\[([ xX~!/pP-])\]\s+(.*)$")
 STORY_HEADING_RE = re.compile(r"^(#{3,4})\s+`?([A-Z][A-Z0-9]+-\d+)`?\s*[—–-]\s*(.+)$")
 ID_PREFIX_RE = re.compile(r"^`?([A-Z][A-Z0-9]+-\d+)`?[\s:—–-]+(.+)$")
 TAG_RE = re.compile(r"\[([^\]]+)\]")
@@ -71,7 +71,7 @@ class RoadmapItem:
     id: str
     title: str
     section: str
-    status: str  # todo | in_progress | blocked | done
+    status: str  # todo | in_progress | blocked | parked | done | archived
     tags: list[str]
     line: int
     kind: str  # checkbox | story_heading
@@ -137,7 +137,7 @@ def analyze_dependencies(items: list[RoadmapItem]) -> dict:
     cycle_ids = [by_id[uid].id for uid, deg in indeg.items() if deg > 0]
 
     # Longest open dependency chain (ignoring cycles)
-    open_ids = {it.id.upper() for it in items if it.status != "done" and it.id not in cycle_ids}
+    open_ids = {it.id.upper() for it in items if it.status not in ("done", "archived") and it.id not in cycle_ids}
     memo: dict[str, list[str]] = {}
 
     def longest_from(uid: str) -> list[str]:
@@ -236,7 +236,7 @@ def sort_dev_order(items: list[RoadmapItem]) -> list[RoadmapItem]:
             if in_deg[v] == 0 and not visited[v]:
                 heapq.heappush(heap, (keys[v], v))
 
-    done_ids = {it.id.upper() for it in items if it.status == "done"}
+    done_ids = {it.id.upper() for it in items if it.status in ("done", "archived")}
     result: list[RoadmapItem] = []
     for pos, idx in enumerate(ordered_indices, 1):
         it = items[idx]
@@ -277,8 +277,12 @@ def parse_roadmap(path: Path) -> list[RoadmapItem]:
                 status = "in_progress"
             elif "[BLOCKED]" in rest.upper():
                 status = "blocked"
-            tags = [t for t in TAG_RE.findall(rest) if t.upper() not in ("DONE", "IN PROGRESS", "BLOCKED")]
-            clean_title = re.sub(r"`\s*`", "", TAG_RE.sub("", rest)).replace("✅", "").replace("🔄", "").strip()
+            elif "[PARKED]" in rest.upper() or "⏸" in rest:
+                status = "parked"
+            elif "[ARCHIVED]" in rest.upper():
+                status = "archived"
+            tags = [t for t in TAG_RE.findall(rest) if t.upper() not in ("DONE", "IN PROGRESS", "BLOCKED", "PARKED", "ARCHIVED")]
+            clean_title = re.sub(r"`\s*`", "", TAG_RE.sub("", rest)).replace("✅", "").replace("🔄", "").replace("⏸️", "").replace("⏸", "").strip()
             section = f"{current_h2} · {current_h3}" if current_h3 else current_h2
 
             details: list[str] = []
@@ -313,6 +317,10 @@ def parse_roadmap(path: Path) -> list[RoadmapItem]:
                 status = "in_progress"
             elif mark == "!":
                 status = "blocked"
+            elif mark in ("p", "P"):
+                status = "parked"
+            elif mark == "-":
+                status = "archived"
             else:
                 status = "todo"
             tags = TAG_RE.findall(body)
@@ -321,6 +329,10 @@ def parse_roadmap(path: Path) -> list[RoadmapItem]:
                 for t in tags
             ):
                 status = "blocked"
+            elif status == "todo" and any(t.strip().lower() == "parked" for t in tags):
+                status = "parked"
+            elif status == "todo" and any(t.strip().lower() == "archived" for t in tags):
+                status = "archived"
             im = ID_PREFIX_RE.match(body)
             if im:
                 item_id = im.group(1)
@@ -390,7 +402,7 @@ def set_item_status(
     stamp = f" ({today}, {sha[:7]})" if sha else f" ({today})"
 
     if match.kind == "checkbox":
-        mark_map = {"todo": " ", "in_progress": "~", "blocked": "!", "done": "x"}
+        mark_map = {"todo": " ", "in_progress": "~", "blocked": "!", "parked": "p", "done": "x", "archived": "-"}
         m = CHECKBOX_RE.match(orig)
         if not m:
             return False
@@ -399,8 +411,8 @@ def set_item_status(
         lines[idx] = f"{m.group(1)}[{mark_map[new_status]}] {body}{suffix}"
         child_indent = " " * (len(orig) - len(orig.lstrip(" ")) + 2)
     else:
-        cleaned = re.sub(r"\s*(\[DONE\]|\[IN PROGRESS\]|\[BLOCKED\]|✅|🔄)\s*", " ", orig).strip()
-        badge = {"todo": "", "in_progress": " [IN PROGRESS]", "blocked": " [BLOCKED]", "done": " ✅"}[new_status]
+        cleaned = re.sub(r"\s*(\[DONE\]|\[IN PROGRESS\]|\[BLOCKED\]|\[PARKED\]|\[ARCHIVED\]|✅|🔄|⏸️|⏸)\s*", " ", orig).strip()
+        badge = {"todo": "", "in_progress": " [IN PROGRESS]", "blocked": " [BLOCKED]", "parked": " [PARKED]", "done": " ✅", "archived": " [ARCHIVED]"}[new_status]
         lines[idx] = f"{cleaned}{badge}"
         child_indent = ""
 
@@ -497,18 +509,23 @@ def render_terminal(items: list[RoadmapItem], roadmap_path: Path, board_url: str
     c_dim = "\033[2m" if use_color else ""
     c_bold = "\033[1m" if use_color else ""
 
-    total = len(items)
-    done = sum(1 for i in items if i.status == "done")
-    in_prog = sum(1 for i in items if i.status == "in_progress")
-    blocked = sum(1 for i in items if i.status == "blocked")
+    active_items = [i for i in items if i.status != "archived"]
+    total = len(active_items)
+    done = sum(1 for i in active_items if i.status == "done")
+    in_prog = sum(1 for i in active_items if i.status == "in_progress")
+    blocked = sum(1 for i in active_items if i.status == "blocked")
+    parked = sum(1 for i in active_items if i.status == "parked")
+    archived = len(items) - total
     pct = int(round((done / total) * 100)) if total else 0
     bar_w = 24
     filled = int(round((done / total) * bar_w)) if total else 0
     bar = "█" * filled + "░" * (bar_w - filled)
+    parked_str = f"  {c_dim}parked: {parked}{c_reset}" if parked else ""
+    archived_str = f"  {c_dim}archived: {archived}{c_reset}" if archived else ""
 
     out = [
         f"{c_bold}ROADMAP{c_reset}  [{c_green}{bar}{c_reset}] {done}/{total} ({pct}%)  "
-        f"{c_yellow}in-progress: {in_prog}{c_reset}  {c_red}blocked: {blocked}{c_reset}  (dev order)",
+        f"{c_yellow}in-progress: {in_prog}{c_reset}  {c_red}blocked: {blocked}{c_reset}{parked_str}{archived_str}  (dev order)",
         f"{c_dim}File:  file://{roadmap_path.resolve()}{c_reset}",
         f"{c_dim}Board: {board_url}{c_reset}",
         "",
@@ -519,9 +536,11 @@ def render_terminal(items: list[RoadmapItem], roadmap_path: Path, board_url: str
         "done": f"{c_green}[x]{c_reset}",
         "in_progress": f"{c_yellow}[~]{c_reset}",
         "blocked": f"{c_red}[!]{c_reset}",
+        "parked": f"{c_dim}[p]{c_reset}",
+        "archived": f"{c_dim}[-]{c_reset}",
         "todo": "[ ]",
     }
-    for it in items:
+    for it in active_items:
         if it.section != last_section:
             out.append(f"{c_bold}{it.section}{c_reset}")
             last_section = it.section
@@ -613,4 +632,142 @@ def _extract_story(details: list[str]) -> str:
         if s and not s.lower().startswith("**acceptance criteria"):
             return s
     return ""
+
+
+_FILE_LOC_TOKEN_RE = re.compile(
+    r"^(?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8}(?::\d+(?:(?:,|-)\d+)*)?$"
+)
+_USER_STORY_RE = re.compile(r"^as\s+(?:a|an)\s+.+,\s*i\s+want\b", re.IGNORECASE)
+_INLINE_REPRO_RE = re.compile(r"\s*\(repro:\s*([^)]+)\)\.?\s*$", re.IGNORECASE)
+
+
+def _split_file_loc_list(raw: str) -> list[str]:
+    """Split a comma/semicolon list of file[:line[,line]] references while keeping `file.ts:49,213` intact."""
+    cleaned = raw.strip().strip("`").strip()
+    if not cleaned:
+        return []
+    parts = re.split(r"\s*;\s*|\s*,\s*(?=`?(?:\./)?[A-Za-z0-9_.-]+/)", cleaned)
+    out: list[str] = []
+    for p in parts:
+        tok = p.strip().strip("`").strip()
+        if tok:
+            out.append(tok)
+    return out
+
+
+def _clean_display_title(title: str) -> tuple[str, list[str]]:
+    """Strip trailing `(path/to/file.ext:line, ...)` code locations from a ticket title for clean display."""
+    t = (title or "").strip()
+    m = re.search(r"\s*\(([^()]+)\)\s*$", t)
+    if not m:
+        return t, []
+    tokens = _split_file_loc_list(m.group(1))
+    if not tokens or not all(_FILE_LOC_TOKEN_RE.match(tok) for tok in tokens):
+        return t, []
+    clean = t[:m.start()].rstrip(" —-:")
+    if not clean:
+        return t, []
+    return clean, tokens
+
+
+def _extract_structured_sections(title: str, details: list[str]) -> dict:
+    """Parse a ticket's title and overview detail bullets into structured display & LLM sections."""
+    display_title, title_files = _clean_display_title(title)
+    story = ""
+    is_user_story = False
+    technical_context: list[str] = []
+    repro = ""
+    files: list[str] = list(title_files)
+    verify = ""
+    guardrails = ""
+    criteria: list[str] = []
+
+    def add_files(raw_list: list[str]) -> None:
+        seen = {f.lower() for f in files}
+        for fp in raw_list:
+            if fp and fp.lower() not in seen:
+                files.append(fp)
+                seen.add(fp.lower())
+
+    def peel_inline_repro(text: str) -> str:
+        nonlocal repro
+        m_rep = _INLINE_REPRO_RE.search(text)
+        if m_rep:
+            if not repro:
+                repro = m_rep.group(1).strip()
+            stripped = text[:m_rep.start()].rstrip()
+            if stripped and stripped[-1] not in ".!?":
+                stripped += "."
+            return stripped
+        return text
+
+    for raw_line in details:
+        if re.match(r"^\s*-\s*\*\*Completed:\*\*", raw_line, re.IGNORECASE):
+            continue
+        if re.match(r"^\s*-\s*\*\*Blocked\b", raw_line, re.IGNORECASE):
+            continue
+        s = re.sub(r"^\s*-\s*", "", raw_line).strip()
+        if not s:
+            continue
+        if re.match(r"^\*\*Acceptance Criteria:?\*\*$", s, re.IGNORECASE):
+            continue
+
+        m_story = re.match(r"^\*\*Story:\*\*\s*(.+)$", s, re.IGNORECASE)
+        if m_story:
+            story = m_story.group(1).strip()
+            is_user_story = True
+            continue
+
+        m_tech = re.match(r"^\*\*(?:Technical Context|Root Cause|Context|What):\*\*\s*(.+)$", s, re.IGNORECASE)
+        if m_tech:
+            technical_context.append(peel_inline_repro(m_tech.group(1).strip()))
+            continue
+
+        m_repro = re.match(r"^\*\*Repro(?:duction)?:\*\*\s*(.+)$", s, re.IGNORECASE)
+        if m_repro:
+            repro = m_repro.group(1).strip()
+            continue
+
+        m_files = re.match(r"^\*\*(?:Files|Code Locations|Locations?):\*\*\s*(.+)$", s, re.IGNORECASE)
+        if m_files:
+            add_files(_split_file_loc_list(m_files.group(1)))
+            continue
+
+        m_verify = re.match(r"^\*\*(?:Verify|Verification|Test):\*\*\s*(.+)$", s, re.IGNORECASE)
+        if m_verify:
+            verify = m_verify.group(1).strip()
+            continue
+
+        m_guard = re.match(r"^\*\*(?:Guardrails?|Do Not Break|Invariants?):\*\*\s*(.+)$", s, re.IGNORECASE)
+        if m_guard:
+            guardrails = m_guard.group(1).strip()
+            continue
+
+        if not story and _USER_STORY_RE.match(s):
+            story = s
+            is_user_story = True
+            continue
+
+        # Legacy audit / technical prose bullets (e.g. "Impact: ...", inline "(repro: ...)", or first prose bullet when title had file paths)
+        if (
+            re.match(r"^(?:Impact|Root cause|Why|What):\s*", s, re.IGNORECASE)
+            or _INLINE_REPRO_RE.search(s)
+            or (title_files and not technical_context and not criteria)
+        ):
+            technical_context.append(peel_inline_repro(s))
+            continue
+
+        criteria.append(s)
+
+    return {
+        "display_title": display_title,
+        "story": story,
+        "is_user_story": is_user_story,
+        "technical_context": technical_context,
+        "repro": repro,
+        "files": files,
+        "verify": verify,
+        "guardrails": guardrails,
+        "criteria": criteria,
+    }
 
