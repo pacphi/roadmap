@@ -36,7 +36,7 @@ Drop theoretical or textbook-only concerns. Every security finding must point to
 2. Respect locked decisions in `CLAUDE.md` and `docs/adr/` — drop any finding that contradicts a locked architectural decision.
 3. Examine only in-scope dimensions:
    - **Bugs & Security (`bugs`):** Logic errors, race conditions, broken error propagation, N+1 queries/missing indexes, broken UI state/a11y/empty states, API contract mismatches, missing critical-path tests, dead code.
-   - **Refactoring (`refactor`):** Duplicated logic, overlong/tangled functions, inconsistent patterns that can be simplified **with zero external behavior change**.
+   - **Refactoring (`refactor`):** Duplicated logic, overlong/tangled functions, bloated high-LOC monolithic files mixing unrelated responsibilities (candidates for cohesive domain modules behind a thin facade, separating pure logic from side effects and isolating shared types/state to prevent circular imports), and inconsistent patterns — anything that can be made smaller or clearer **with zero external behavior change**.
    - **Features & Gaps (`features`):** Tier 1 missing foundations that block end-to-end flows (`Gap`, P0/P1) and Tier 2 grounded enhancements (`Feature`, P2/P3).
 
 ## Phase 2: Synthesis & Self-Challenge
@@ -44,7 +44,7 @@ Drop theoretical or textbook-only concerns. Every security finding must point to
 Before keeping any finding, challenge it:
 1. **Deduplicate & collapse:** Merge overlapping findings; if B is a symptom of A, keep A and fold B into A's note.
 2. **Real-cost bar:** Would a senior engineer flag this? If cost is negligible or it contradicts an ADR, drop it.
-3. **Refactor bar:** Must genuinely shrink/simplify code while preserving 100% of current behavior.
+3. **Refactor bar:** Must deliver genuinely clearer, simpler structure while preserving 100% of current outputs, edge cases, and external interfaces. For **large-file modularization** findings (splitting bloated high-LOC files into modules), total LOC across files may rise slightly due to imports, exports, and a facade — the bar is genuinely clearer domain boundaries, high cohesion, and small module interfaces. Never flag a file purely to hit an arbitrary line-count target, and never propose dumping code into generic `utils`/`helpers` buckets.
 4. **Priority ranking:**
    - **P0 — Critical:** Data loss, exploitable security issue, or broken core flow right now.
    - **P1 — High:** User-facing bug, severe performance issue, or missing foundation blocking a major flow.
@@ -75,8 +75,8 @@ Scope: <comma-separated scopes>
 ## Refactoring
 
 - [ ] **[2] [P2] Refactor** — <Short clear title with NO file paths>
-      <One sentence: what is duplicated or tangled>
-      <One sentence: what it simplifies to with identical behavior>
+      <One sentence: what is duplicated, tangled, inconsistent, or overly large/monolithic>
+      <One sentence: what it simplifies or decomposes to with identical behavior and clearer/smaller structure>
       📍 path/to/file.ext:18
 
 ## Features
@@ -105,3 +105,11 @@ When running in `bug-loop` or `loop` mode, after writing the pass's audit markdo
    - Commit locally on the audit branch (**one item → one commit**).
    - Immediately mark that item completed in the pass's `docs/audits/audit-*.md` file by changing `- [ ]` to `- [x]`, wrapping the title in `~~...~~ **COMPLETED YYYY-MM-DD**`, and adding `↳ Fixed: <1-line summary> (<short-sha>)`.
 5. Only skip an item if fixing it would require a destructive/irreversible action, a missing secret, or an unresolvable verification failure — leave it unticked `- [ ]` with a brief `↳ Blocked: <reason>` note so the loop controller's stagnation guard detects it cleanly.
+
+**Large-file modularization playbook (applies whenever a `Refactor` item splits a high-LOC file into modules):**
+- **Lock down behavior first:** verify characterization or integration tests cover the file's public behavior before moving code; if coverage is missing, add characterization tests first before any structural move.
+- **Map dependencies before cutting:** trace internal calls, shared state, and types to identify natural domain clusters and prevent circular imports.
+- **Split by domain cohesion, not LOC:** draw boundaries around domain responsibilities (vertical slices) and separate pure business logic from side effects (I/O, network, DB, DOM); optimize for small, clear module interfaces rather than hitting a line-count target, and never create generic `utils`/`helpers` dumping grounds.
+- **Preserve the public API via a facade:** keep the original file as a thin facade/barrel re-exporting its public interface so existing callers do not break; only migrate callers off the facade when explicitly in scope.
+- **Extract in safe order:** move shared types, constants, and core state into a lower-level module first to prevent circular dependencies, then extract pure leaf functions (zero outward dependencies), and finally extract stateful/side-effectful domain modules.
+- **Separate structural moves from logic edits:** never mix behavior changes or logic cleanups with file moves; extract one cohesive module at a time, run the full test suite and circular-dependency/lint checks after each extraction, and keep the suite green before committing.
