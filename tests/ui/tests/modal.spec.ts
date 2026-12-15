@@ -69,7 +69,7 @@ test.describe("Ticket modal", () => {
   });
 
   test("stopped ticket shows failure stage banner and Resume from Tester action", async ({ page, board, pageErrors }) => {
-    const runsDir = path.join(board.repo, ".roadmap", "runs");
+    const runsDir = board.stateRunsDir;
     mkdirSync(runsDir, { recursive: true });
     writeFileSync(
       path.join(runsDir, "AA-02-status.json"),
@@ -92,6 +92,83 @@ test.describe("Ticket modal", () => {
     await expect(page.locator("#ov-resume-stage-btn")).toHaveText("Resume from Tester");
     await expect(page.locator("#ov-restart-fresh-btn")).toHaveText("Restart from Beginning");
     await expect(page.locator("#m-actions button", { hasText: "Resume from Tester" })).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("completed dependency pills are styled green while open ones stay blue", async ({ page, board, pageErrors }) => {
+    await openBoard(page, board);
+
+    // AA-02 depends on AA-01 (already Done) -> pill should have dep-done class in overview and sidebar.
+    await card(page, "AA-02").click();
+    await page.locator(".modal-tab", { hasText: /overview/i }).click();
+    const aa01SideChip = page.locator('.jira-side .dep-chip[data-jump="AA-01"]');
+    const aa01MainChip = page.locator('.jira-main .dep-chip[data-jump="AA-01"]');
+    await expect(aa01SideChip).toHaveClass(/dep-done/);
+    await expect(aa01MainChip).toHaveClass(/dep-done/);
+    const doneColor = await aa01SideChip.evaluate((el) => getComputedStyle(el).color);
+
+    // AA-03 depends on AA-02 (In Progress) -> pill should not have dep-done class.
+    await page.keyboard.press("Escape");
+    await card(page, "AA-03").click();
+    const aa02SideChip = page.locator('.jira-side .dep-chip[data-jump="AA-02"]');
+    const aa02MainChip = page.locator('.jira-main .dep-chip[data-jump="AA-02"]');
+    await expect(aa02SideChip).not.toHaveClass(/dep-done/);
+    await expect(aa02MainChip).not.toHaveClass(/dep-done/);
+    const openColor = await aa02SideChip.evaluate((el) => getComputedStyle(el).color);
+    expect(doneColor).not.toBe(openColor);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("title-only ticket Enrich button launches Enrich flow; saving reopens modal with only green Run", async ({ page, board, pageErrors }) => {
+    await page.route("**/api/enrich/draft", async (route) => {
+      const body = route.request().postDataJSON();
+      expect(body).toEqual({ ids: ["AA-07"] });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          cli: "claude",
+          drafts: [
+            {
+              id: "AA-07",
+              title: "Harden CSP headers",
+              status_check: "open",
+              story: "Enforce nonce-based CSP headers on all board endpoints.",
+              technical_context: ["Send per-response nonces on inline script and style tags."],
+              files: ["plugins/roadmap/skills/roadmap/scripts/roadmap_pkg/server.py"],
+              verify: "Run Playwright security spec.",
+              guardrails: "Do not allow unsafe-inline.",
+              criteria: ["Zero CSP violations on board load"],
+            },
+          ],
+        }),
+      });
+    });
+
+    await openBoard(page, board);
+    await card(page, "AA-07").click();
+
+    const enrichBtn = page.locator("#m-actions button.btn-enrich");
+    await expect(enrichBtn).toHaveText("Enrich");
+    await expect(page.locator("#m-actions button.btn-approve")).toHaveCount(0);
+    await expect(page.locator("#m-actions button", { hasText: "Done" })).toHaveClass(/btn-done-soft/);
+
+    // Clicking Enrich immediately launches /api/enrich/draft and opens the Enrich review modal.
+    await enrichBtn.click();
+    await expect(page.locator("#enrich-backdrop")).toHaveClass(/open/);
+    await expect(page.locator("#enrich-body")).toContainText("Enforce nonce-based CSP headers");
+
+    // Saving the enrichment writes ROADMAP.md and automatically reopens AA-07 with only a green "Run" button.
+    await page.locator("#enrich-apply").click();
+    await expect(page.locator("#enrich-backdrop")).not.toHaveClass(/open/);
+    await expect(page.locator("#modal-backdrop")).toHaveClass(/open/);
+    await expect(page.locator("#m-title")).toContainText("Harden CSP headers");
+
+    const runBtn = page.locator("#m-actions button.btn-approve");
+    await expect(runBtn).toHaveText("Run");
+    await expect(page.locator("#m-actions button", { hasText: /Enrich/ })).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
 });

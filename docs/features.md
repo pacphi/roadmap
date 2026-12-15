@@ -35,4 +35,3 @@ All previews use sample `acme-app` data and render on GitHub as animated vector 
 ### SSE Live Streaming Console
 <img src="mockups/live-console-mockup.svg" alt="Live Streaming Console" width="100%" />
 
-Interactive HTML mockups of newer screens are in [`mockups/`](mockups/), for example [analytics](mockups/analytics-view.html) and [commits](mockups/commits-ui-integration.html).

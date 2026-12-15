@@ -18,7 +18,9 @@ import time
 from pathlib import Path
 
 from . import ROADMAP_SCRIPT, resolve_override
+from .backlog_ops import _is_title_only_item, auto_enrich_ticket_if_bare
 from .cli_models import (
+    git_exe,
     command_for_cli,
     detect_installed_clis,
     effective_models,
@@ -26,6 +28,7 @@ from .cli_models import (
     failover_candidates,
 )
 from .git_ops import (
+    _is_safe_worktree_path,
     auto_commit_and_push_roadmap,
     ensure_ticket_worktree,
     git_short_head,
@@ -48,7 +51,7 @@ from .storage import (
 )
 
 def server_state_path(roadmap_path: Path) -> Path:
-    return roadmap_path.resolve().parent / ".roadmap" / "server.json"
+    return user_state_dir_for(roadmap_path) / "server.json"
 
 
 def _server_alive(port: int, expected_roadmap: Path | None = None) -> bool:
@@ -134,17 +137,21 @@ def cancel_active_run(roadmap_path: Path, item_id: str | None = None) -> tuple[b
         return False, "No active agent pipeline is running."
     pid = int(act.get("pid", 0))
     killed = _terminate_pid(pid, group=True)
+    repo_root = roadmap_path.resolve().parent
     rdir = runs_dir_for(roadmap_path)
     tid = str(act.get("id", "run"))
     log_path = rdir / f"{tid}.log"
-    if _is_safe_contained_path(log_path, rdir):
+    if _is_safe_contained_path(log_path, repo_root):
         try:
             with open(log_path, "ab") as lf:
                 lf.write(f"\n=== Pipeline cancelled by user (PID {pid}) ===\n".encode("utf-8"))
         except OSError:
             pass
-    for ap in (active_run_path_for(roadmap_path, tid), rdir / "active.json"):
-        if ap.exists() and not ap.is_symlink():
+    for ap, root_chk in (
+        (active_run_path_for(roadmap_path, tid), user_state_dir_for(roadmap_path)),
+        (rdir / "active.json", repo_root),
+    ):
+        if ap.exists() and _is_safe_contained_path(ap, root_chk):
             try:
                 cur = json.loads(ap.read_text(encoding="utf-8"))
                 if str(cur.get("id", "")).upper() == tid.upper():
@@ -168,27 +175,26 @@ def prune_orphan_worktrees(roadmap_path: Path, *, force: bool = False) -> list[s
     if not is_git_repo(repo_root):
         return []
     wt_root = repo_root / ".roadmap" / "worktrees"
-    if not wt_root.exists():
+    if not wt_root.exists() or not _is_safe_contained_path(wt_root, repo_root):
         return []
     items = {it.id.upper(): it for it in parse_roadmap(roadmap_path)}
-    act = active_run_info(roadmap_path)
-    active_id = act.get("id", "").upper() if act else ""
+    active_ids = {str(r.get("id", "")).upper() for r in active_runs_info(roadmap_path) if r.get("id")}
     removed: list[str] = []
     for entry in sorted(wt_root.iterdir()):
-        if not entry.is_dir() or entry.is_symlink():
+        if not entry.is_dir() or not _is_safe_worktree_path(repo_root, entry):
             continue
         eid = entry.name.upper()
-        if eid == active_id:
+        if eid in active_ids:
             continue
         it = items.get(eid)
         if it is not None and it.status == "in_progress" and not force:
             continue
         if not force:
-            st = subprocess.run(["git", "-C", str(entry), "status", "--porcelain"], capture_output=True, text=True, check=False)
+            st = subprocess.run([git_exe(), "-C", str(entry), "status", "--porcelain"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
             dirty = [ln for ln in (st.stdout or "").splitlines() if ln.strip() and not ln[3:].strip().startswith(".roadmap/")]
             if dirty:
                 continue
-        cmd = ["git", "-C", str(repo_root), "worktree", "remove"]
+        cmd = [git_exe(), "-C", str(repo_root), "worktree", "remove"]
         if force:
             cmd.append("--force")
         cmd.append(str(entry))
@@ -196,9 +202,45 @@ def prune_orphan_worktrees(roadmap_path: Path, *, force: bool = False) -> list[s
         if res.returncode == 0:
             removed.append(entry.name)
             branch = worktree_branch_for(entry.name)
-            subprocess.run(["git", "-C", str(repo_root), "branch", "-d", branch], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    subprocess.run(["git", "-C", str(repo_root), "worktree", "prune"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.run([git_exe(), "-C", str(repo_root), "branch", "-d", branch], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    subprocess.run([git_exe(), "-C", str(repo_root), "worktree", "prune"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     return removed
+
+
+def list_worktrees_status(roadmap_path: Path) -> list[dict]:
+    """Return status summaries for non-symlink worktree checkouts under .roadmap/worktrees/."""
+    repo_root = roadmap_path.resolve().parent
+    wt_root = repo_root / ".roadmap" / "worktrees"
+    if not wt_root.exists() or not _is_safe_contained_path(wt_root, repo_root):
+        return []
+    items = {it.id.upper(): it for it in parse_roadmap(roadmap_path)}
+    active_ids = {str(r.get("id", "")).upper() for r in active_runs_info(roadmap_path) if r.get("id")}
+    is_git = is_git_repo(repo_root)
+    rows: list[dict] = []
+    for entry in sorted(wt_root.iterdir()):
+        if not entry.is_dir() or not _is_safe_worktree_path(repo_root, entry):
+            continue
+        eid = entry.name.upper()
+        it = items.get(eid)
+        dirty = False
+        if is_git:
+            st = subprocess.run(
+                [git_exe(), "-C", str(entry), "status", "--porcelain"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            )
+            dirty = any(
+                ln.strip() and not ln[3:].strip().startswith(".roadmap/")
+                for ln in (st.stdout or "").splitlines()
+            )
+        rows.append({
+            "name": entry.name,
+            "path": entry.relative_to(repo_root).as_posix(),
+            "branch": worktree_branch_for(entry.name),
+            "active": eid in active_ids,
+            "ticket_status": it.status if it else "orphan",
+            "dirty": dirty,
+        })
+    return rows
 
 
 def ensure_server_running(roadmap_path: Path) -> str:
@@ -247,7 +289,7 @@ def ensure_server_running(roadmap_path: Path) -> str:
 
 
 def run_status_path_for(roadmap_path: Path, item_id: str) -> Path:
-    return runs_dir_for(roadmap_path) / f"{item_id}-status.json"
+    return user_state_dir_for(roadmap_path) / "runs" / f"{item_id}-status.json"
 
 
 def record_run_status(
@@ -261,9 +303,51 @@ def record_run_status(
     question: str = "",
     agent: str | None = None,
     failover_from: str | None = None,
+    duration_sec: float | None = None,
+    usage: dict | None = None,
 ) -> None:
-    rdir = runs_dir_for(roadmap_path)
+    state_root = user_state_dir_for(roadmap_path)
     sp = run_status_path_for(roadmap_path, item_id)
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    existing: dict = {}
+    if sp.exists() and _is_safe_contained_path(sp, state_root):
+        try:
+            loaded = json.loads(sp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+
+    started_at = str(existing.get("started_at") or "").strip() or now_iso
+    stage_durations = existing.get("stage_durations")
+    if not isinstance(stage_durations, dict):
+        stage_durations = {}
+    else:
+        stage_durations = {str(k): v for k, v in stage_durations.items() if isinstance(v, (int, float))}
+    if stage and duration_sec is not None:
+        stage_durations[str(stage).strip().lower()] = round(max(0.0, float(duration_sec)), 1)
+    stage_usage = existing.get("stage_usage")
+    if not isinstance(stage_usage, dict):
+        stage_usage = {}
+    else:
+        stage_usage = {str(k): v for k, v in stage_usage.items() if isinstance(v, dict)}
+    if stage and isinstance(usage, dict) and usage:
+        sk = str(stage).strip().lower()
+        clean_u: dict[str, object] = {}
+        for k in ("input_tokens", "output_tokens", "cache_read_input_tokens"):
+            if isinstance(usage.get(k), (int, float)):
+                clean_u[k] = int(usage[k])
+        if isinstance(usage.get("cost_usd"), (int, float)):
+            clean_u["cost_usd"] = round(max(0.0, float(usage["cost_usd"])), 6)
+        if clean_u:
+            stage_usage[sk] = clean_u
+    total_cost_usd = round(
+        sum(float(v.get("cost_usd", 0.0)) for v in stage_usage.values() if isinstance(v.get("cost_usd"), (int, float))),
+        6,
+    )
+
     payload: dict[str, object] = {
         "id": item_id,
         "state": state,
@@ -271,14 +355,25 @@ def record_run_status(
         "exit_code": exit_code,
         "message": message,
         "question": question.strip(),
-        "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "started_at": started_at,
+        "updated_at": now_iso,
+        "stage_durations": stage_durations,
+        "stage_usage": stage_usage,
+        "total_cost_usd": total_cost_usd,
     }
+    if state in ("completed", "done"):
+        payload["completed_at"] = now_iso
+        try:
+            st_dt = datetime.datetime.strptime(started_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+            payload["cycle_time_sec"] = round(max(0.0, (now_dt - st_dt).total_seconds()), 1)
+        except Exception:
+            pass
     if agent:
         payload["agent"] = agent
     if failover_from:
         payload["failover_from"] = failover_from
     try:
-        write_text_atomic(sp, json.dumps(payload, indent=2) + "\n", allowed_root=rdir)
+        write_text_atomic(sp, json.dumps(payload, indent=2) + "\n", allowed_root=state_root)
     except Exception:
         pass
 
@@ -317,12 +412,13 @@ def _resolve_start_index(stages: list[tuple[str, str]], start_stage: str | None)
 
 
 def load_run_statuses(roadmap_path: Path) -> dict[str, dict]:
-    rdir = runs_dir_for(roadmap_path)
+    state_root = user_state_dir_for(roadmap_path)
+    rdir = state_root / "runs"
     out: dict[str, dict] = {}
-    if not rdir.exists() or rdir.is_symlink():
+    if not rdir.exists() or not _is_safe_contained_path(rdir, state_root):
         return out
     for p in rdir.glob("*-status.json"):
-        if not _is_safe_contained_path(p, rdir):
+        if not _is_safe_contained_path(p, state_root):
             continue
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
@@ -382,20 +478,17 @@ def _pid_is_alive(pid: int) -> bool:
 
 
 def active_run_path_for(roadmap_path: Path, item_id: str) -> Path:
-    return runs_dir_for(roadmap_path) / f"{item_id}-active.json"
+    return user_state_dir_for(roadmap_path) / "runs" / f"{item_id}-active.json"
 
 
 def active_runs_info(roadmap_path: Path) -> list[dict]:
-    """Return all currently alive per-ticket runs (plus legacy active.json if present)."""
-    rdir = runs_dir_for(roadmap_path)
+    """Return all currently alive per-ticket runs from user_state_dir."""
+    rdir = user_state_dir_for(roadmap_path) / "runs"
     if not rdir.exists() or rdir.is_symlink():
         return []
     seen: set[str] = set()
     runs: list[dict] = []
     candidates = sorted(rdir.glob("*-active.json"))
-    legacy = rdir / "active.json"
-    if legacy.exists():
-        candidates.append(legacy)
     for ap in candidates:
         if not _is_safe_contained_path(ap, rdir):
             continue
@@ -421,11 +514,11 @@ def active_run_info(roadmap_path: Path, item_id: str | None = None) -> dict | No
 
 
 def feedback_path_for(roadmap_path: Path, item_id: str) -> Path:
-    return user_state_dir_for(roadmap_path) / "runs" / f"{item_id}-feedback.md"
+    return user_state_dir_for(roadmap_path) / "approvals" / f"{item_id}-feedback.md"
 
 
 def plan_path_for(roadmap_path: Path, item_id: str) -> Path:
-    return user_state_dir_for(roadmap_path) / "runs" / f"{item_id}-plan.md"
+    return user_state_dir_for(roadmap_path) / "plans" / f"{item_id}-plan.md"
 
 
 def comments_path_for(roadmap_path: Path, item_id: str) -> Path:
@@ -503,7 +596,7 @@ def resolve_ticket_mockup(repo_root: Path, item_id: str, filename: str) -> Path 
         return None
     for d in (worktree_path_for(repo_root, item_id) / "docs" / "mockups", repo_root / "docs" / "mockups"):
         cand = d / safe
-        if _is_safe_contained_path(cand, d) and cand.exists() and cand.is_file():
+        if _is_safe_contained_path(cand, repo_root) and _is_safe_contained_path(cand, d) and cand.exists() and cand.is_file():
             return cand
     return None
 
@@ -855,7 +948,7 @@ def _describe_active_child(root_pid: int) -> str:
             ["ps", "-eo", "pid=,ppid=,%cpu=,comm=,args="],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=2,
             check=False,
         )
@@ -935,6 +1028,31 @@ def _extract_heavy_step_label(line: str) -> str | None:
     return None
 
 
+def _extract_stream_usage(raw_line: str) -> dict | None:
+    """Extract optional token usage and cost_usd from a claude/agy stream-json result event."""
+    stripped = raw_line.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        ev = json.loads(stripped)
+    except Exception:
+        return None
+    if not isinstance(ev, dict):
+        return None
+    if ev.get("type") != "result" and ev.get("event") != "result":
+        return None
+    out: dict[str, object] = {}
+    usage = ev.get("usage")
+    if isinstance(usage, dict):
+        for k in ("input_tokens", "output_tokens", "cache_read_input_tokens"):
+            if isinstance(usage.get(k), (int, float)):
+                out[k] = int(usage[k])
+    cost = ev.get("total_cost_usd") if "total_cost_usd" in ev else ev.get("cost_usd")
+    if isinstance(cost, (int, float)):
+        out["cost_usd"] = round(max(0.0, float(cost)), 6)
+    return out or None
+
+
 def _stream_process_output(
     proc: subprocess.Popen,
     cli_name: str,
@@ -944,6 +1062,7 @@ def _stream_process_output(
     stage_timeout: int = 0,
     heartbeat_sec: float = 30.0,
     captured_lines: list[str] | None = None,
+    usage_out: dict | None = None,
 ) -> int:
     """Stream agent stdout with heartbeats, heavy-step milestones, and timeout warnings."""
     assert proc.stdout is not None
@@ -1012,6 +1131,10 @@ def _stream_process_output(
         if item_q is None:
             eof = True
             break
+        if usage_out is not None:
+            u = _extract_stream_usage(item_q)
+            if u:
+                usage_out.update(u)
 
         now = time.monotonic()
         last_output_mono = now
@@ -1074,11 +1197,11 @@ def _reap_finished_worktree(roadmap_path: Path, item_id: str) -> None:
             return
         repo_root = roadmap_path.resolve().parent
         wt = worktree_path_for(repo_root, item.id)
-        if not wt.exists():
+        if not wt.exists() or not _is_safe_worktree_path(repo_root, wt):
             return
         for args in (["worktree", "remove", "--force", str(wt)], ["worktree", "prune"],
                      ["branch", "-d", worktree_branch_for(item.id)]):
-            subprocess.run(["git", "-C", str(repo_root), *args], stdout=subprocess.DEVNULL,
+            subprocess.run([git_exe(), "-C", str(repo_root), *args], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=False)
         # On Windows git can delete a worktree's files and unregister it, yet fail to remove the
         # directory itself while another process still has it as its working directory. Git then
@@ -1105,6 +1228,36 @@ def _remove_empty_dirs(root: Path) -> bool:
     except OSError:
         return False
     return True
+
+
+def _start_timeout_timer(
+    proc: subprocess.Popen,
+    timeout_sec: int,
+    on_fire: threading.Event | None = None,
+) -> threading.Timer | None:
+    """Start a daemon timer that terminates `proc`'s process group and escalates to SIGKILL after 5s."""
+    if timeout_sec <= 0:
+        return None
+
+    def _on_timeout() -> None:
+        if on_fire is not None:
+            on_fire.set()
+        _terminate_pid(proc.pid, group=True)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                pass
+
+    t = threading.Timer(timeout_sec, _on_timeout)
+    t.daemon = True
+    t.start()
+    return t
 
 
 def _run_ticket_pipeline(
@@ -1143,8 +1296,9 @@ def _run_ticket_pipeline(
             work_cwd, wt_branch = wt_info
 
     rdir = runs_dir_for(roadmap_path)
-    rdir.mkdir(parents=True, exist_ok=True)
     log_path = rdir / f"{item.id}.log"
+    _ensure_safe_target(log_path, repo_root)
+    rdir.mkdir(parents=True, exist_ok=True)
     plan_path = plan_path_for(roadmap_path, item.id)
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     has_planner = roles["planner"] != "none"
@@ -1171,9 +1325,9 @@ def _run_ticket_pipeline(
             "branch": wt_branch,
         }
         ap = active_run_path_for(roadmap_path, item.id)
-        write_text_atomic(ap, json.dumps(info, indent=2) + "\n", allowed_root=rdir)
+        write_text_atomic(ap, json.dumps(info, indent=2) + "\n", allowed_root=ap.parent)
 
-    _ensure_safe_target(log_path, rdir)
+    _ensure_safe_target(log_path, repo_root)
     try:
         with open(log_path, "ab") as lf:
             if wt_branch:
@@ -1189,9 +1343,9 @@ def _run_ticket_pipeline(
                     )
                     lf.flush()
                     continue
-                if stage_name == "builder" and not skip_planner and cfg.get("plan_approval", False) and roles["planner"] != "none" and not _has_plan_approval(roadmap_path, item.id):
-                    plan_q = _extract_plan_question(plan_path) or f"Approve this plan for {item.id} so Builder can implement it?"
-                    lf.write(f"\n=== Paused before Builder: awaiting human plan approval for {item.id} ===\nQuestion: {plan_q}\n".encode("utf-8"))
+                if stage_name in ("builder", "tester") and cfg.get("plan_approval", False) and roles["planner"] != "none" and not _has_plan_approval(roadmap_path, item.id):
+                    plan_q = _extract_plan_question(plan_path) or f"Approve this plan for {item.id} so {stage_name.title()} can proceed?"
+                    lf.write(f"\n=== Paused before {stage_name.title()}: awaiting human plan approval for {item.id} ===\nQuestion: {plan_q}\n".encode("utf-8"))
                     lf.flush()
                     record_run_status(roadmap_path, item.id, "awaiting_approval", stage="planner", exit_code=0, message="Awaiting human plan approval", question=plan_q)
                     return 0
@@ -1255,6 +1409,7 @@ def _run_ticket_pipeline(
                         env["NO_COLOR"] = "1"
                         if wt_branch and (repo_root / "Cargo.toml").exists() and "CARGO_TARGET_DIR" not in env:
                             env["CARGO_TARGET_DIR"] = str(repo_root / "target")
+                        stage_t0 = time.monotonic()
                         proc = subprocess.Popen(
                             cmd,
                             cwd=str(work_cwd),
@@ -1262,24 +1417,16 @@ def _run_ticket_pipeline(
                             stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,
                             env=env,
+                            start_new_session=(os.name != "nt"),
                         )
                         assert proc.stdout is not None
                         timed_out = threading.Event()
                         stage_timeout = int(cfg.get("stage_timeout_sec", 1800) or 0)
-                        timer: threading.Timer | None = None
-                        if stage_timeout > 0:
-                            def _on_timeout(p: subprocess.Popen = proc) -> None:
-                                timed_out.set()
-                                try:
-                                    p.terminate()
-                                except OSError:
-                                    pass
-                            timer = threading.Timer(stage_timeout, _on_timeout)
-                            timer.daemon = True
-                            timer.start()
+                        timer = _start_timeout_timer(proc, stage_timeout, on_fire=timed_out)
                         last_stage_lines = []
                         last_stage_name = stage_name
                         hb_sec = float(cfg.get("heartbeat_sec", 30.0) or 30.0)
+                        stage_usage_captured: dict = {}
                         try:
                             rc = _stream_process_output(
                                 proc,
@@ -1289,10 +1436,12 @@ def _run_ticket_pipeline(
                                 stage_timeout=stage_timeout,
                                 heartbeat_sec=hb_sec,
                                 captured_lines=last_stage_lines,
+                                usage_out=stage_usage_captured,
                             )
                         finally:
                             if timer is not None:
                                 timer.cancel()
+                        stage_elapsed = time.monotonic() - stage_t0
                         if timed_out.is_set():
                             stage_failed = True
                             fail_rc = 124
@@ -1301,6 +1450,17 @@ def _run_ticket_pipeline(
                             stage_failed = True
                             fail_rc = rc
                             fail_reason = f"{stage_name.title()} exited with code {rc}"
+                        else:
+                            record_run_status(
+                                roadmap_path,
+                                item.id,
+                                "running",
+                                stage=stage_name,
+                                agent=actual_cli,
+                                failover_from=failover_from,
+                                duration_sec=stage_elapsed,
+                                usage=stage_usage_captured or None,
+                            )
 
                     if not stage_failed:
                         break
@@ -1357,7 +1517,7 @@ def _run_ticket_pipeline(
             refreshed_it = next((i for i in refreshed_items if i.id.upper() == item.id.upper()), None)
             is_now_done = bool(refreshed_it and refreshed_it.status == "done")
             tail_q = "" if is_now_done else _extract_tail_question(last_stage_lines if stages else [])
-            if not skip_planner and cfg.get("plan_approval", False) and roles["planner"] != "none" and not _has_plan_approval(roadmap_path, item.id):
+            if cfg.get("plan_approval", False) and roles["planner"] != "none" and not _has_plan_approval(roadmap_path, item.id):
                 plan_q = _extract_plan_question(plan_path) or f"Approve this plan for {item.id} so Builder can implement it?"
                 lf.write(f"\n=== Paused: awaiting human plan approval for {item.id} ===\nQuestion: {plan_q}\n".encode("utf-8"))
                 lf.flush()
@@ -1386,10 +1546,10 @@ def _run_ticket_pipeline(
                     if not is_git_repo(check_dir):
                         return 0
                     st_res = subprocess.run(
-                        ["git", "-C", str(check_dir), "status", "--porcelain"],
+                        [git_exe(), "-C", str(check_dir), "status", "--porcelain"],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
-                        text=True,
+                        text=True, encoding="utf-8", errors="replace",
                         check=False,
                     )
                     return sum(
@@ -1444,26 +1604,23 @@ def _run_ticket_pipeline(
                             stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,
-                            bufsize=1,
+                            start_new_session=(os.name != "nt"),
                         )
+                        g_timeout = int(cfg.get("stage_timeout_sec", 1800) or 0)
+                        g_timer = _start_timeout_timer(g_proc, g_timeout)
                         g_lines: list[str] = []
-                        g_delta: list[str] = []
-                        assert g_proc.stdout is not None
-                        for raw_b in g_proc.stdout:
-                            raw_s = raw_b.decode("utf-8", errors="replace")
-                            for fmt_ln in _format_stream_line(guard_cli, raw_s, g_delta):
-                                g_lines.append(fmt_ln)
-                                if len(g_lines) > 80:
-                                    g_lines = g_lines[-80:]
-                                lf.write((fmt_ln + "\n").encode("utf-8"))
-                                lf.flush()
-                        if g_delta:
-                            flushed = "".join(g_delta).strip()
-                            if flushed:
-                                g_lines.append(flushed)
-                                lf.write((flushed + "\n").encode("utf-8"))
-                                lf.flush()
-                        g_proc.wait()
+                        try:
+                            _stream_process_output(
+                                g_proc,
+                                guard_cli,
+                                lf,
+                                stage_label=f"Completion Guard ({guard_stage.title()}: {guard_cli})",
+                                heartbeat_sec=float(cfg.get("heartbeat_sec", 30.0) or 30.0),
+                                captured_lines=g_lines,
+                            )
+                        finally:
+                            if g_timer is not None:
+                                g_timer.cancel()
                         refreshed_items = parse_roadmap(roadmap_path)
                         refreshed_it = next((i for i in refreshed_items if i.id.upper() == item.id.upper()), None)
                         if refreshed_it and refreshed_it.status == "done":
@@ -1548,10 +1705,11 @@ def spawn_agent_for_ticket(
         start_idx = _resolve_start_index(stages, start_stage)
         first_stage, first_cli = stages[start_idx]
 
+        repo_root = roadmap_path.resolve().parent
         rdir = runs_dir_for(roadmap_path)
-        rdir.mkdir(parents=True, exist_ok=True)
         log_path = rdir / f"{item.id}.log"
-        _ensure_safe_target(log_path, rdir)
+        _ensure_safe_target(log_path, repo_root)
+        rdir.mkdir(parents=True, exist_ok=True)
         chain_str = " -> ".join(f"{r}:{c}" for r, c in stages)
         log_mode = "ab" if append_log else "wb"
         with open(log_path, log_mode) as lf:
@@ -1593,7 +1751,7 @@ def spawn_agent_for_ticket(
             "roles": roles,
         }
         ap = active_run_path_for(roadmap_path, item.id)
-        _ensure_safe_target(ap, rdir)
+        _ensure_safe_target(ap, ap.parent)
         # Only write initial stub if the child has not already written richer state or exited.
         already_written = False
         if ap.exists():
@@ -1604,7 +1762,7 @@ def spawn_agent_for_ticket(
             except Exception:
                 pass
         if not already_written and proc.poll() is None:
-            write_text_atomic(ap, json.dumps(info, indent=2) + "\n", allowed_root=rdir)
+            write_text_atomic(ap, json.dumps(info, indent=2) + "\n", allowed_root=ap.parent)
         threading.Thread(target=proc.wait, daemon=True).start()
         return info
 
@@ -1615,8 +1773,11 @@ def resume_ticket(roadmap_path: Path, item_id: str, action: str, message: str) -
     if not item:
         return None
     if item.status != "in_progress":
-        set_item_status(roadmap_path, item.id, "in_progress", None, None)
+        with roadmap_lock(roadmap_path):
+            set_item_status(roadmap_path, item.id, "in_progress", None, None)
+    repo_root = roadmap_path.resolve().parent
     rdir = runs_dir_for(roadmap_path)
+    _ensure_safe_target(rdir, repo_root)
     rdir.mkdir(parents=True, exist_ok=True)
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     statuses = load_run_statuses(roadmap_path)
@@ -1662,13 +1823,13 @@ def resume_ticket(roadmap_path: Path, item_id: str, action: str, message: str) -
     except Exception:
         pass
     log_path = rdir / f"{item.id}.log"
-    _ensure_safe_target(log_path, rdir)
+    _ensure_safe_target(log_path, repo_root)
     with open(log_path, "ab") as lf:
         lf.write(f"\n=== Human {tag}: {note} ===\n".encode("utf-8"))
     # Clear stale active.json if previous process exited
     if active_run_info(roadmap_path) is None:
         ap = rdir / "active.json"
-        if ap.exists():
+        if ap.exists() and _is_safe_contained_path(ap, repo_root):
             try:
                 ap.unlink()
             except OSError:
@@ -1688,6 +1849,17 @@ def _is_owner_gated(item: RoadmapItem) -> bool:
     return any(t.strip().lower() in ("owner-gated", "owner", "manual") for t in (item.tags or []))
 
 
+def _ticket_declared_files(item: RoadmapItem) -> set[str]:
+    """Return normalized file paths declared on a ticket (for parallel conflict avoidance)."""
+    sec = _extract_structured_sections(item.title, item.details)
+    paths: set[str] = set()
+    for raw in sec.get("files") or []:
+        p = str(raw).strip().strip("`").split(":")[0].replace("\\", "/").lstrip("./").lower()
+        if p:
+            paths.add(p)
+    return paths
+
+
 def start_next_ready(
     roadmap_path: Path,
     spawn: bool = False,
@@ -1705,6 +1877,8 @@ def start_next_ready(
                 i
                 for i in items
                 if i.status == "in_progress"
+                and not i.waiting_on
+                and not (should_skip_owner and _is_owner_gated(i))
                 and i.id.upper() not in active_ids
                 and (statuses.get(i.id) or {}).get("state") not in paused_states
             ),
@@ -1714,21 +1888,30 @@ def start_next_ready(
             # Don't start another ticket if an existing in_progress ticket is running or paused and we're at capacity
             cfg = load_config(roadmap_path)
             max_parallel = clamp_max_parallel(cfg.get("max_parallel", 1)) if cfg.get("worktrees", True) else 1
-            in_prog_count = sum(1 for i in items if i.status == "in_progress")
-            if in_prog_count >= max_parallel:
+            in_prog_items = [i for i in items if i.status == "in_progress"]
+            if len(in_prog_items) >= max_parallel:
                 return None, None
-            active = next(
-                (
-                    i
-                    for i in items
-                    if i.status == "todo"
-                    and not i.waiting_on
-                    and not (should_skip_owner and _is_owner_gated(i))
-                ),
-                None,
-            )
-            if not active:
+            ready_candidates = [
+                i
+                for i in items
+                if i.status == "todo"
+                and not i.waiting_on
+                and not (should_skip_owner and _is_owner_gated(i))
+            ]
+            if not ready_candidates:
                 return None, None
+            active = ready_candidates[0]
+            if max_parallel > 1 and in_prog_items:
+                in_prog_files: set[str] = set()
+                for ip in in_prog_items:
+                    in_prog_files.update(_ticket_declared_files(ip))
+                if in_prog_files:
+                    disjoint = next(
+                        (cand for cand in ready_candidates if not (_ticket_declared_files(cand) & in_prog_files)),
+                        None,
+                    )
+                    if disjoint is not None:
+                        active = disjoint
             set_item_status(roadmap_path, active.id, "in_progress", None, None)
     run_info = resolve_override("spawn_agent_for_ticket", spawn_agent_for_ticket)(roadmap_path, active) if spawn else None
     return active, run_info
@@ -1764,8 +1947,9 @@ def pending_chain_path_for(roadmap_path: Path) -> Path:
 
 
 def load_pending_chain(roadmap_path: Path) -> dict | None:
+    repo_root = roadmap_path.resolve().parent
     p = pending_chain_path_for(roadmap_path)
-    if not p.exists() or p.is_symlink():
+    if not p.exists() or not _is_safe_contained_path(p, repo_root):
         return None
     try:
         data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
@@ -1794,8 +1978,9 @@ def load_pending_chain(roadmap_path: Path) -> dict | None:
 
 def check_due_pending_chain(roadmap_path: Path) -> tuple[RoadmapItem | None, dict | None]:
     """If a scheduled Auto-Chain countdown has reached start_at, fire it safely under roadmap_lock."""
+    repo_root = roadmap_path.resolve().parent
     p = pending_chain_path_for(roadmap_path)
-    if not p.exists() or p.is_symlink():
+    if not p.exists() or not _is_safe_contained_path(p, repo_root):
         return None, None
     try:
         data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
@@ -1817,8 +2002,9 @@ def check_due_pending_chain(roadmap_path: Path) -> tuple[RoadmapItem | None, dic
 
 
 def cancel_pending_chain(roadmap_path: Path) -> bool:
+    repo_root = roadmap_path.resolve().parent
     p = pending_chain_path_for(roadmap_path)
-    if p.exists() and not p.is_symlink():
+    if p.exists() and _is_safe_contained_path(p, repo_root):
         try:
             p.unlink()
             return True
@@ -1838,7 +2024,7 @@ def _spawn_chain_delay_worker(roadmap_path: Path, finished_id: str, next_id: str
         "--next", next_id,
         "--delay", str(delay_seconds),
     ]
-    subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
         cwd=str(roadmap_path.resolve().parent),
         stdin=subprocess.DEVNULL,
@@ -1846,6 +2032,7 @@ def _spawn_chain_delay_worker(roadmap_path: Path, finished_id: str, next_id: str
         stderr=subprocess.DEVNULL,
         **_detached_popen_kwargs(),
     )
+    threading.Thread(target=proc.wait, daemon=True).start()
 
 
 def run_chain_delay_worker(roadmap_path: Path, finished_id: str, next_id: str, delay_seconds: int = CHAIN_DELAY_SECONDS) -> int:
@@ -1899,7 +2086,10 @@ def start_next_in_chain(
         if not nxt:
             return None, None
         if delay_seconds > 0:
+            repo_root = roadmap_path.resolve().parent
             rdir = runs_dir_for(roadmap_path)
+            cp = pending_chain_path_for(roadmap_path)
+            _ensure_safe_target(cp, repo_root)
             rdir.mkdir(parents=True, exist_ok=True)
             payload = {
                 "from_id": finished_id,
@@ -1907,7 +2097,7 @@ def start_next_in_chain(
                 "delay_seconds": int(delay_seconds),
                 "start_at": time.time() + int(delay_seconds),
             }
-            write_text_atomic(pending_chain_path_for(roadmap_path), json.dumps(payload, indent=2) + "\n", allowed_root=rdir)
+            write_text_atomic(cp, json.dumps(payload, indent=2) + "\n", allowed_root=repo_root)
             _spawn_chain_delay_worker(roadmap_path, finished_id, nxt.id, int(delay_seconds))
             return nxt, {"scheduled": True, "delay_seconds": int(delay_seconds), "next_id": nxt.id}
         cancel_pending_chain(roadmap_path)
@@ -1915,9 +2105,8 @@ def start_next_in_chain(
     # Auto-enrich bare title-only chained tickets before starting (never pauses the chain)
     enrich_note = ""
     try:
-        from . import audit as _audit_mod
-        if _audit_mod._is_title_only_item(nxt):
-            nxt, enrich_state = _audit_mod.auto_enrich_ticket_if_bare(roadmap_path, nxt)
+        if _is_title_only_item(nxt):
+            nxt, enrich_state = auto_enrich_ticket_if_bare(roadmap_path, nxt)
             if enrich_state == "enriched":
                 enrich_note = "Auto-enriched bare ticket before starting chain step."
     except Exception:
@@ -1976,27 +2165,18 @@ def finish_active(
             active = next((i for i in items if i.status == "in_progress"), None)
         if not active:
             return None, None
+        cfg = load_config(roadmap_path)
+        roles = effective_roles(cfg)
+        if cfg.get("plan_approval", False) and roles.get("planner", "none") != "none" and not _has_plan_approval(roadmap_path, active.id):
+            raise RuntimeError(f"Cannot finish {active.id}: awaiting human plan approval before merge.")
+        if _requires_mockup_first(active, cfg) and not _has_human_approval(roadmap_path, active.id):
+            raise RuntimeError(f"Cannot finish {active.id}: awaiting human mockup approval before merge.")
         repo_root = roadmap_path.resolve().parent
         merged_ok, merge_err = merge_and_cleanup_worktree(repo_root, active.id)
         if not merged_ok:
             raise RuntimeError(merge_err)
         resolved_sha = sha or git_short_head(repo_root)
         set_item_status(roadmap_path, active.id, "done", resolved_sha, summary, done_details)
-        cfg = load_config(roadmap_path)
-        if cfg.get("auto_push"):
-            push_ok, push_msg = auto_commit_and_push_roadmap(roadmap_path, active.id)
-            if push_msg:
-                try:
-                    add_ticket_comment(
-                        roadmap_path,
-                        active.id,
-                        push_msg if push_ok else f"Warning: {push_msg}",
-                        author="System",
-                        role="system",
-                        kind="activity",
-                    )
-                except Exception:
-                    pass
         per_ticket_ap = active_run_path_for(roadmap_path, active.id)
         if per_ticket_ap.exists():
             try:
@@ -2004,13 +2184,28 @@ def finish_active(
             except OSError:
                 pass
         legacy_ap = runs_dir_for(roadmap_path) / "active.json"
-        if legacy_ap.exists():
+        if legacy_ap.exists() and _is_safe_contained_path(legacy_ap, roadmap_path.resolve().parent):
             try:
                 ldata = json.loads(legacy_ap.read_text(encoding="utf-8", errors="replace"))
                 if not ldata.get("id") or str(ldata.get("id")).upper() == active.id.upper():
                     legacy_ap.unlink()
             except OSError:
                 pass
+            except Exception:
+                pass
+        should_push = bool(cfg.get("auto_push"))
+    if should_push:
+        push_ok, push_msg = auto_commit_and_push_roadmap(roadmap_path, active.id)
+        if push_msg:
+            try:
+                add_ticket_comment(
+                    roadmap_path,
+                    active.id,
+                    push_msg if push_ok else f"Warning: {push_msg}",
+                    author="System",
+                    role="system",
+                    kind="activity",
+                )
             except Exception:
                 pass
     next_started = None
