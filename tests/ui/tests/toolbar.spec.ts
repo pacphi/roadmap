@@ -45,10 +45,26 @@ test.describe("Toolbar controls", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("Audit dialog opens with scope chips", async ({ page, board, pageErrors }) => {
+  test("Audit dialog opens cleanly and hides footer action buttons when no open findings or in loop modes", async ({ page, board, pageErrors }) => {
     await openBoard(page, board);
+    await page.locator("#tools-btn").click();
+    await expect(page.locator("#tools-menu")).toBeVisible();
     await page.locator("#audit-btn").click();
     await expect(page.locator("#audit-backdrop")).toHaveClass(/open/);
+    await expect(page.locator("#aud-import-btn")).toBeHidden();
+    await expect(page.locator("#aud-run-seq-btn")).toBeHidden();
+    await page.locator('[data-rmode="bug-loop"]').click();
+    await expect(page.locator("#aud-run-btn")).toHaveText("Start Bug-Fix Loop");
+    await expect(page.locator("#aud-import-btn")).toBeHidden();
+    await expect(page.locator("#aud-run-seq-btn")).toBeHidden();
+    await page.locator('[data-rmode="loop"]').click();
+    await expect(page.locator("#aud-run-btn")).toHaveText("Start Sweep Loop");
+    await expect(page.locator("#aud-import-btn")).toBeHidden();
+    await expect(page.locator("#aud-run-seq-btn")).toBeHidden();
+    await page.locator('[data-rmode="readonly"]').click();
+    await expect(page.locator("#aud-run-btn")).toHaveText("Run Audit");
+    await expect(page.locator("#aud-import-btn")).toBeHidden();
+    await expect(page.locator("#aud-run-seq-btn")).toBeHidden();
     await page.locator("#aud-close").click();
     await expect(page.locator("#audit-backdrop")).not.toHaveClass(/open/);
     expect(pageErrors).toEqual([]);

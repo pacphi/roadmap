@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .git_ops import check_ticket_branch_merged
-from .storage import record_completion_time, write_text_atomic
+from .storage import record_completion_time, roadmap_lock, write_text_atomic
 
 CHECKBOX_RE = re.compile(r"^(\s*-\s*)\[([ xX~!/pP-])\]\s+(.*)$")
 STORY_HEADING_RE = re.compile(r"^(#{3,4})\s+`?([A-Z][A-Z0-9]+-\d+)`?\s*[—–-]\s*(.+)$")
@@ -136,27 +136,40 @@ def analyze_dependencies(items: list[RoadmapItem]) -> dict:
                 q.append(v)
     cycle_ids = [by_id[uid].id for uid, deg in indeg.items() if deg > 0]
 
-    # Longest open dependency chain (ignoring cycles)
+    # Longest open dependency chain (iterative topological DP — O(V+E), no RecursionError)
     open_ids = {it.id.upper() for it in items if it.status not in ("done", "archived") and it.id not in cycle_ids}
-    memo: dict[str, list[str]] = {}
-
-    def longest_from(uid: str) -> list[str]:
-        if uid in memo:
-            return memo[uid]
-        best: list[str] = []
+    open_indeg: dict[str, int] = {uid: 0 for uid in open_ids}
+    for uid in open_ids:
         for ch in children.get(uid, []):
             if ch in open_ids:
-                cand = longest_from(ch)
-                if len(cand) > len(best):
-                    best = cand
-        memo[uid] = [by_id[uid].id] + best
-        return memo[uid]
-
+                open_indeg[ch] += 1
+    topo: list[str] = [uid for uid, deg in open_indeg.items() if deg == 0]
+    t_idx = 0
+    while t_idx < len(topo):
+        u = topo[t_idx]
+        t_idx += 1
+        for ch in children.get(u, []):
+            if ch in open_ids:
+                open_indeg[ch] -= 1
+                if open_indeg[ch] == 0:
+                    topo.append(ch)
+    best_len: dict[str, int] = {}
+    next_hop: dict[str, str | None] = {}
+    for uid in reversed(topo):
+        b_len = 1
+        b_next: str | None = None
+        for ch in children.get(uid, []):
+            if ch in best_len and best_len[ch] + 1 > b_len:
+                b_len = best_len[ch] + 1
+                b_next = ch
+        best_len[uid] = b_len
+        next_hop[uid] = b_next
+    best_start = max(best_len, key=lambda u: best_len[u], default=None)
     critical_path: list[str] = []
-    for uid in open_ids:
-        chain = longest_from(uid)
-        if len(chain) > len(critical_path):
-            critical_path = chain
+    cur_u = best_start
+    while cur_u is not None:
+        critical_path.append(by_id[cur_u].id)
+        cur_u = next_hop.get(cur_u)
 
     return {
         "missing_deps": missing_deps,
@@ -638,7 +651,7 @@ _FILE_LOC_TOKEN_RE = re.compile(
     r"^(?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8}(?::\d+(?:(?:,|-)\d+)*)?$"
 )
 _USER_STORY_RE = re.compile(r"^as\s+(?:a|an)\s+.+,\s*i\s+want\b", re.IGNORECASE)
-_INLINE_REPRO_RE = re.compile(r"\s*\(repro:\s*([^)]+)\)\.?\s*$", re.IGNORECASE)
+_INLINE_REPRO_RE = re.compile(r"\(repro:\s*([^)]+)\)\.?\s*$", re.IGNORECASE)
 
 
 def _split_file_loc_list(raw: str) -> list[str]:
@@ -769,5 +782,202 @@ def _extract_structured_sections(title: str, details: list[str]) -> dict:
         "verify": verify,
         "guardrails": guardrails,
         "criteria": criteria,
+    }
+
+
+def next_ticket_prefix_and_num(items: list[RoadmapItem], repo_root: Path, *, min_pad: int = 2) -> tuple[str, int, int]:
+    """Return (prefix, max_num, zero_pad) using the repo's dominant ticket ID pattern."""
+    default_prefix = derive_project_prefix(repo_root.name)
+    prefix_counts: dict[str, int] = {}
+    prefix_max: dict[str, int] = {}
+    prefix_width: dict[str, int] = {}
+    for it in items:
+        m = re.match(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)$", it.id)
+        if m:
+            p_key = m.group(1)
+            num_s = m.group(2)
+            num_val = int(num_s)
+            prefix_counts[p_key] = prefix_counts.get(p_key, 0) + 1
+            prefix_max[p_key] = max(prefix_max.get(p_key, 0), num_val)
+            prefix_width[p_key] = max(prefix_width.get(p_key, 0), len(num_s))
+    prefix = (
+        max(prefix_counts, key=lambda k: (prefix_counts[k], k == default_prefix, k))
+        if prefix_counts
+        else default_prefix
+    )
+    max_num = prefix_max.get(prefix, 0)
+    pad = max(min_pad, prefix_width.get(prefix, min_pad), 3 if (max_num + 1) >= 100 else min_pad)
+    return prefix, max_num, pad
+
+
+def add_roadmap_ticket(
+    roadmap_path: Path,
+    title: str,
+    *,
+    epic: str | None = None,
+    depends: list[str] | None = None,
+    tags: list[str] | None = None,
+    parked: bool = False,
+    notes: str | None = None,
+) -> dict:
+    """Atomically append a new ticket to ROADMAP.md with a consistent prefix and minimal diff."""
+    clean_title = re.sub(r"\s+", " ", (title or "").replace("\r", " ").replace("\n", " ")).strip()
+    if not clean_title:
+        return {"ok": False, "error": "Ticket title cannot be empty."}
+
+    clean_epic = re.sub(r"\s+", " ", (epic or "").replace("\r", " ").replace("\n", " ")).strip()
+    clean_notes = re.sub(r"\s+", " ", (notes or "").replace("\r", " ").replace("\n", " ")).strip()
+
+    with roadmap_lock(roadmap_path):
+        raw = roadmap_path.read_text(encoding="utf-8")
+        items = parse_roadmap(roadmap_path)
+
+        prefix, max_num, pad = next_ticket_prefix_and_num(items, roadmap_path.resolve().parent, min_pad=3)
+        next_num = max_num + 1
+        new_id = f"{prefix}-{next_num:0{pad}d}"
+
+        # Format checkbox line
+        marker = "P" if parked else " "
+        parts: list[str] = [f"- [{marker}] `{new_id}` {clean_title}"]
+        clean_tags: list[str] = []
+        for t in tags or []:
+            tok = re.sub(r"[\[\]\r\n]+", "", str(t)).strip()
+            if tok and tok not in clean_tags:
+                clean_tags.append(tok)
+                parts.append(f"[{tok}]")
+        clean_deps: list[str] = []
+        for d in depends or []:
+            for tok in re.split(r"[\s,]+", str(d).strip()):
+                tok = tok.strip().upper()
+                if re.match(r"^[A-Z][A-Z0-9]+-\d+$", tok) and tok not in clean_deps:
+                    clean_deps.append(tok)
+        if clean_deps:
+            parts.append(f"[depends: {', '.join(clean_deps)}]")
+
+        ticket_lines = [" ".join(parts)]
+        if clean_notes:
+            ticket_lines.append(f"  - {clean_notes}")
+        ticket_block = "\n".join(ticket_lines)
+
+        lines = raw.splitlines()
+        h2_indices = [i for i, ln in enumerate(lines) if ln.startswith("## ")]
+
+        target_h2: int | None = None
+        if clean_epic:
+            ep_low = clean_epic.lower()
+            for idx in h2_indices:
+                heading = lines[idx][3:].strip().lower()
+                if heading == ep_low or ep_low in heading:
+                    target_h2 = idx
+                    break
+        elif h2_indices:
+            target_h2 = h2_indices[-1]
+
+        if target_h2 is not None:
+            # Find the next ## heading after target_h2 (or EOF)
+            next_h2 = next((i for i in h2_indices if i > target_h2), len(lines))
+            insert_at = next_h2
+            while insert_at > target_h2 + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            new_lines = lines[:insert_at] + ticket_lines + lines[insert_at:]
+            new_text = "\n".join(new_lines) + ("\n" if raw.endswith("\n") or not raw else "")
+            section_name = lines[target_h2][3:].strip()
+        else:
+            sep = "\n\n" if raw.strip() else ""
+            if clean_epic:
+                new_text = raw.rstrip("\n") + f"{sep}## {clean_epic}\n\n{ticket_block}\n"
+                section_name = clean_epic
+            else:
+                new_text = raw.rstrip("\n") + (("\n" if raw.strip() else "") + f"{ticket_block}\n")
+                section_name = "General"
+
+        write_text_atomic(roadmap_path, new_text, allowed_root=roadmap_path.resolve().parent)
+
+    return {
+        "ok": True,
+        "id": new_id,
+        "title": clean_title,
+        "section": section_name,
+        "status": "parked" if parked else "todo",
+        "depends_on": clean_deps,
+        "tags": clean_tags,
+    }
+
+
+def update_roadmap_ticket(
+    roadmap_path: Path,
+    item_id: str,
+    *,
+    title: str | None = None,
+    tags: list[str] | None = None,
+    depends: list[str] | None = None,
+) -> dict:
+    """Atomically update an existing ticket's title, tags, and/or [depends:] while preserving all other lines byte-for-byte."""
+    if roadmap_path.is_symlink():
+        return {"ok": False, "error": "Refusing to modify symlinked ROADMAP.md"}
+    target_u = (item_id or "").strip().upper()
+    if not target_u:
+        return {"ok": False, "error": "Missing ticket ID."}
+
+    with roadmap_lock(roadmap_path):
+        raw = roadmap_path.read_text(encoding="utf-8")
+        items = parse_roadmap(roadmap_path)
+        item = next((i for i in items if i.id.upper() == target_u), None)
+        if item is None:
+            return {"ok": False, "error": f"Ticket '{item_id}' not found."}
+
+        lines = raw.splitlines()
+        idx = item.line - 1
+        if idx < 0 or idx >= len(lines):
+            return {"ok": False, "error": f"Ticket line out of range for '{item_id}'."}
+        orig_line = lines[idx]
+
+        cm = CHECKBOX_RE.match(orig_line)
+        if not cm:
+            return {"ok": False, "error": f"Inline editing is only supported for checkbox tickets ('{item.id}')."}
+
+        indent, marker, body = cm.group(1), cm.group(2), cm.group(3)
+        # Preserve optional backticked ID prefix on the line
+        id_m = re.match(rf"^(`?){re.escape(item.id)}(`?)(\s+)", body)
+        if id_m:
+            id_prefix = f"{id_m.group(1)}{item.id}{id_m.group(2)}{id_m.group(3)}"
+        else:
+            id_prefix = f"`{item.id}` "
+
+        new_title = item.title if title is None else re.sub(r"\s+", " ", str(title).replace("\r", " ").replace("\n", " ")).strip()
+        new_title = re.sub(r"[\[\]]+", "", new_title).strip()
+        if not new_title:
+            return {"ok": False, "error": "Ticket title cannot be empty."}
+
+        use_tags = item.tags if tags is None else tags
+        clean_tags: list[str] = []
+        for t in use_tags:
+            tok = re.sub(r"[\[\]\r\n]+", "", str(t)).strip()
+            if tok and tok.lower() != "depends" and not tok.lower().startswith("depends:") and tok not in clean_tags:
+                clean_tags.append(tok)
+
+        use_deps = item.depends_on if depends is None else depends
+        clean_deps: list[str] = []
+        for d in use_deps:
+            tok = re.sub(r"[^A-Za-z0-9._-]", "", str(d)).strip().upper()
+            if tok and tok != item.id.upper() and tok not in clean_deps:
+                clean_deps.append(tok)
+
+        parts = [f"{indent}- [{marker}] {id_prefix}{new_title}"]
+        for t in clean_tags:
+            parts.append(f"[{t}]")
+        if clean_deps:
+            parts.append(f"[depends: {', '.join(clean_deps)}]")
+        lines[idx] = " ".join(parts)
+
+        new_text = "\n".join(lines) + ("\n" if raw.endswith("\n") else "")
+        write_text_atomic(roadmap_path, new_text, allowed_root=roadmap_path.resolve().parent)
+
+    return {
+        "ok": True,
+        "id": item.id,
+        "title": new_title,
+        "tags": clean_tags,
+        "depends_on": clean_deps,
     }
 
