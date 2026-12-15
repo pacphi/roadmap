@@ -1847,6 +1847,33 @@ class PlanApprovalGateTests(unittest.TestCase):
         scan_after = roadmap.find_thin_tickets(rm)
         self.assertEqual(scan_after["thin_count"], 0)
 
+    def test_enrich_draft_accepts_files_as_a_comma_separated_string(self) -> None:
+        # Planners sometimes return "files" as one string instead of a list. That path used to raise
+        # NameError because backlog_ops called _split_file_loc_list without importing it.
+        rm = self.root / "ROADMAP_ENRICH_STR.md"
+        rm.write_text("# Enrich Test\n\n## Now\n- [ ] `ES-01` Xero integration\n", encoding="utf-8")
+        llm_json = json.dumps({
+            "enriched": [{
+                "id": "ES-01",
+                "status_check": "needed",
+                "title": "Sync issued invoices to Xero",
+                "story": "As an exporter, I want issued invoices synced to Xero so I avoid manual re-keying.",
+                "technical_context": "OAuth2 connection per org with queued sync worker.",
+                "files": "src/integrations/xero.ts:49,213, src/worker/queue.ts",
+                "verify": "npm test -- xero-sync",
+                "guardrails": "Never block invoice issuing when Xero is down.",
+            }]
+        })
+
+        def fake_planner(cli: str, prompt: str, model: str | None = None):
+            return cli, [sys.executable, "-c", f"print({llm_json!r})"]
+
+        with mock.patch.object(roadmap, "command_for_cli", side_effect=fake_planner):
+            with mock.patch("roadmap_pkg.backlog_ops.detect_installed_clis", return_value=["claude"]):
+                drafted = roadmap.draft_ticket_enrichments(rm, ["ES-01"])
+        self.assertTrue(drafted["ok"], drafted)
+        self.assertEqual(drafted["drafts"][0]["files"], ["src/integrations/xero.ts:49,213", "src/worker/queue.ts"])
+
     def test_check_stale_http_endpoints_and_startup_hook(self) -> None:
         repo = self.root / "stale_srv_repo"
         repo.mkdir()
